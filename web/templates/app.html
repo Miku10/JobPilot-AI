@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>JobPilot AI · 求职工作台</title>
+<link rel="stylesheet" href="/static/app.css"/>
+</head>
+<body>
+<div id="app">
+  <header class="app-topbar">
+    <div class="app-top-left">
+      <a class="brand app-brand" href="/"><span class="brand-mark" id="appBrandIcon">✦</span><span>JobPilot AI</span></a>
+      <span class="workspace-label">个人求职工作台</span>
+    </div>
+    <div class="app-top-right">
+      <label class="search-global"><span>⌕</span><input id="globalSearch" placeholder="搜索岗位、公司、技能..."/></label>
+      <button class="icon-btn" id="notifBtn" title="通知">♧<i class="notif-dot hidden" id="notifDot"></i></button>
+      <div class="user-chip"><div class="user-avatar">J</div><span>JobPilot 用户</span></div>
+      <button class="btn btn-secondary btn-sm" onclick="location.href='/'">返回官网</button>
+    </div>
+  </header>
+  <div class="app-layout">
+    <aside class="sidebar">
+      <div class="side-section-label">WORKSPACE</div>
+      <button class="side-link" data-nav="dashboard"><span class="icon">▦</span>工作台</button>
+      <button class="side-link" data-nav="jobs"><span class="icon">⌕</span>岗位发现</button>
+      <button class="side-link" data-nav="monitors"><span class="icon">◷</span>监测任务</button>
+      <button class="side-link" data-nav="agent"><span class="icon">✧</span>AI Agent</button>
+      <div class="side-section-label">MY CAREER</div>
+      <button class="side-link" data-nav="resumes"><span class="icon">▤</span>我的简历</button>
+      <button class="side-link" data-nav="progress"><span class="icon">▥</span>求职进度</button>
+      <div class="side-section-label">CAREER INTELLIGENCE</div>
+      <button class="side-link" data-nav="market"><span class="icon">⌁</span>市场洞察</button>
+      <button class="side-link" data-nav="career"><span class="icon">◎</span>我的竞争力</button>
+      <button class="side-link" data-nav="growth"><span class="icon">↗</span>成长计划</button>
+      <button class="side-link" data-nav="workshop"><span class="icon">✎</span>简历工坊</button>
+      <div class="side-section-label">PREFERENCES</div>
+      <button class="side-link" data-nav="sources"><span class="icon">◉</span>数据连接</button>
+      <button class="side-link" data-nav="settings"><span class="icon">⚙</span>设置与隐私</button>
+      <div class="side-bottom"><div class="connector-mini"><strong><span class="dot"></span> Agent 运行状态</strong><p>任务引擎已就绪,后台任务与通知持续运行。</p><button class="btn btn-quiet btn-sm" data-nav="agent">查看执行记录 ↗</button></div></div>
+    </aside>
+    <main class="app-main" id="mainContent"></main>
+  </div>
+</div>
+<div class="modal-backdrop hidden" id="modalBackdrop"><div class="modal" id="modalBox"></div></div>
+<div class="toast" id="toast"></div>
+<script>
+  document.getElementById("appBrandIcon").textContent = "✦";
+</script>
+<script src="/static/app.js"></script>
+</body>
+</html>

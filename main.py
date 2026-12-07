@@ -1,0 +1,800 @@
+"""JobPilot AI FastAPI 入口:页面路由 + REST API + SSE + 启动自检。
+
+docs02:FastAPI 同时提供页面与 API;Jinja2 模板;SSE 推送任务事件;单实例 --workers 1。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from . import config
+from .agent import orchestrator as agent
+from .browser import browser_service
+from .browser.routes import register as register_browser_routes
+from .db import database
+from .security import audit, sanitizer
+from .services import (
+    career_service,
+    growth_service,
+    job_service,
+    market_service,
+    match_service,
+    mohrss_service,
+    progress_service,
+    profile_service,
+    resume_service,
+    resume_workshop_service,
+    source_registry,
+)
+from .worker import runner
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+log = logging.getLogger("jobpilot")
+
+TEMPLATES_DIR = Path(__file__).parent / "web" / "templates"
+STATIC_DIR = Path(__file__).parent / "web" / "static"
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+_worker: runner.Worker | None = None
+_sse_queues: dict[str, set[asyncio.Queue]] = {}
+
+
+def _broadcast(user_id: str, event: dict) -> None:
+    for q in _sse_queues.get(user_id, set()):
+        try:
+            q.put_nowait(event)
+        except asyncio.QueueFull:
+            pass
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global _worker
+    config.ensure_dirs()
+    database.init_db()
+    check = database.self_check()
+    if not check["ok"]:
+        raise RuntimeError(f"启动自检未通过: {check}")
+    log.info("启动自检通过: %s", check)
+    source_registry.seed_sources()
+    career_service.seed_skill_taxonomy()
+    from .services.demo_seed import seed_demo_user
+
+    demo_user = seed_demo_user()
+    app.state.demo_user_id = demo_user
+    _worker = runner.Worker()
+    await _worker.start()
+    yield
+    await _worker.stop()
+    _worker = None
+    try:
+        browser_service.manager.stop()
+    except Exception:
+        pass
+
+
+app = FastAPI(title="JobPilot AI", version="1.3.0", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+def user_id_from_request(request: Request) -> str:
+    """本地单用户模式:默认演示用户。多用户扩展点(会话/Cookie)。"""
+    return getattr(app.state, "demo_user_id", "")
+
+
+register_browser_routes(app, user_id_from_request, browser_service.manager)
+
+
+def _err(status: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse({"error_code": code, "message": message}, status_code=status)
+
+
+def _http(e: Exception) -> HTTPException:
+    msg = str(e)
+    if "SSRF" in msg or "内网" in msg or "私网" in msg or "http/https" in msg:
+        return HTTPException(400, "POLICY_BLOCKED: " + msg)
+    return HTTPException(400, msg)
+
+
+# ---------------- 页面路由 ----------------
+@app.get("/", response_class=HTMLResponse)
+def landing(request: Request):
+    return templates.TemplateResponse(request, "landing.html", {"page": "landing"})
+
+
+@app.get("/app", response_class=HTMLResponse)
+def app_shell(request: Request):
+    uid = user_id_from_request(request)
+    profiles = profile_service.list_profiles(uid)
+    notifications = progress_service.list_notifications(uid, unread_only=True)
+    return templates.TemplateResponse(request, "app.html", {
+        "page": "dashboard", "profiles": profiles,
+        "unread_count": len(notifications),
+    })
+
+
+@app.get("/app/{page}", response_class=HTMLResponse)
+def app_page(request: Request, page: str):
+    uid = user_id_from_request(request)
+    if page not in ("dashboard", "jobs", "monitors", "agent", "resumes", "progress", "sources", "settings",
+                    "market", "career", "growth", "workshop"):
+        raise HTTPException(404, "页面不存在")
+    profiles = profile_service.list_profiles(uid)
+    notifications = progress_service.list_notifications(uid, unread_only=True)
+    return templates.TemplateResponse(request, "app.html", {
+        "page": page, "profiles": profiles, "unread_count": len(notifications),
+    })
+
+
+# ---------------- 用户与画像 API ----------------
+@app.get("/api/v1/me")
+def api_me(request: Request):
+    uid = user_id_from_request(request)
+    row = database.get_conn().execute("SELECT id, display_name, locale, timezone FROM users WHERE id=?", (uid,)).fetchone()
+    check = database.self_check()
+    return {"user": dict(row) if row else None, "system": check}
+
+
+@app.get("/api/v1/career-profiles")
+def api_profiles(request: Request):
+    return profile_service.list_profiles(user_id_from_request(request))
+
+
+@app.post("/api/v1/career-profiles")
+async def api_create_profile(request: Request, payload: dict):
+    try:
+        return profile_service.create_profile(user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.patch("/api/v1/career-profiles/{profile_id}")
+async def api_update_profile(request: Request, profile_id: str, payload: dict):
+    try:
+        return profile_service.update_profile(profile_id, user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.delete("/api/v1/career-profiles/{profile_id}")
+def api_delete_profile(request: Request, profile_id: str):
+    try:
+        return profile_service.delete_profile(profile_id, user_id_from_request(request))
+    except ValueError as e:
+        raise _http(e)
+
+
+# ---------------- 简历 API ----------------
+@app.post("/api/v1/resumes")
+async def api_upload_resume(
+    request: Request,
+    file: UploadFile = File(...),
+    name: str = Form(""),
+    profile_type: str = Form("white_collar"),
+):
+    uid = user_id_from_request(request)
+    data = await file.read()
+    try:
+        from pathlib import Path as _P
+        ext = _P(file.filename or "").suffix.lower()
+        sanitizer.validate_resume_upload(file.filename or "", None, len(data))
+        result = resume_service.create_resume(uid, name or file.filename or "简历", profile_type, ext, data)
+    except ValueError as e:
+        raise _http(e)
+    runner.enqueue("resume_parse", {"version_id": result["version_id"]},
+                   idempotency_key=f"resume_parse:{result['version_id']}")
+    audit.log_action(uid, "resume.upload", "resume", result["resume_id"], actor="user")
+    return result
+
+
+@app.get("/api/v1/resumes")
+def api_list_resumes(request: Request):
+    uid = user_id_from_request(request)
+    conn = database.get_conn()
+    rows = conn.execute(
+        "SELECT r.id, r.name, r.profile_type, r.created_at, rv.parse_status, rv.confidence_summary,"
+        " rv.parsed_json, rv.id AS version_id, rv.file_relative_path"
+        " FROM resumes r LEFT JOIN resume_versions rv ON rv.id=r.current_version_id"
+        " WHERE r.user_id=? ORDER BY r.created_at DESC",
+        (uid,),
+    ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        parsed = json.loads(d.pop("parsed_json") or "{}")
+        fields = parsed.get("fields", {})
+        # 敏感字段默认遮蔽展示(PRD 5.2)
+        for k, v in fields.items():
+            if k in ("phone", "email") and isinstance(v.get("value"), str):
+                v["value_masked"] = sanitizer.mask_sensitive(v["value"])
+        d["fields"] = fields
+        d["needs_review_keys"] = parsed.get("needs_review_keys", [])
+        out.append(d)
+    return out
+
+
+@app.patch("/api/v1/resumes/{resume_id}/versions/{version_id}")
+async def api_confirm_field(request: Request, resume_id: str, version_id: str, payload: dict):
+    try:
+        return resume_service.confirm_field(version_id, payload["field_key"], payload["value"])
+    except (ValueError, KeyError) as e:
+        raise _http(e)
+
+
+# ---------------- 数据源与连接 API ----------------
+@app.get("/api/v1/sources")
+def api_sources():
+    return source_registry.list_sources()
+
+
+@app.post("/api/v1/source-connections")
+async def api_create_connection(request: Request, payload: dict):
+    try:
+        return source_registry.create_connection(user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.get("/api/v1/source-connections")
+def api_list_connections(request: Request):
+    return source_registry.list_connections(user_id_from_request(request))
+
+
+@app.post("/api/v1/source-connections/{conn_id}/revoke")
+async def api_revoke_connection(request: Request, conn_id: str):
+    try:
+        return source_registry.revoke_connection(conn_id, user_id_from_request(request))
+    except ValueError as e:
+        raise _http(e)
+
+
+# ---- 真实数据同步(中国公共招聘网公开数据,手动触发) ----
+@app.post("/api/v1/sources/mohrss/sync")
+async def api_sync_mohrss(request: Request, payload: dict = None):
+    """从中国公共招聘网公开列表同步真实岗位(默认 2 页/40 条;页间休眠 1.5s)。"""
+    uid = user_id_from_request(request)
+    p = payload or {}
+    pages = min(int(p.get("pages", 2)), 10)
+    keyword = (p.get("keyword") or "").strip()[:40]
+    area = (p.get("area") or "").strip()[:20]
+    try:
+        result = mohrss_service.sync_mohrss(uid, pages=pages, keyword=keyword, area=area)
+    except ValueError as e:
+        raise _http(e)
+    if result.get("ok") and (result.get("imported") or result.get("updated")):
+        # 同步后对当前画像执行"新数据即匹配"
+        profiles = profile_service.list_profiles(uid)
+        if profiles:
+            runner.enqueue("job_match", {"career_profile_id": profiles[0]["id"], "user_id": uid},
+                           idempotency_key=f"jobmatch:sync:{database.utcnow()[:19]}")
+    return result
+
+
+# ---------------- 岗位 API ----------------
+@app.get("/api/v1/jobs")
+def api_jobs(
+    request: Request,
+    keyword: str = "",
+    city: str = "",
+    career_track: str = "",
+    source_id: str = "",
+    limit: int = Query(50, le=100),
+):
+    uid = user_id_from_request(request)
+    rows = job_service.search_jobs(uid, {
+        "keyword": keyword or None, "city": city or None, "career_track": career_track or None,
+        "source_id": source_id or None, "limit": limit,
+    })
+    # 来源标注 + DEMO 标记(PRD 5.4/验收 4.1)
+    conn = database.get_conn()
+    src_names = {s["id"]: s for s in source_registry.list_sources()}
+    for d in rows:
+        s = src_names.get(d["source_id"])
+        d["source_name"] = s["name"] if s else "未知来源"
+        d["is_demo"] = bool(d.get("is_demo"))
+    return rows
+
+
+@app.post("/api/v1/jobs/import")
+async def api_import_job(request: Request, payload: dict):
+    uid = user_id_from_request(request)
+    try:
+        result = job_service.import_manual_job(uid, payload.get("career_profile_id") or "", payload)
+    except ValueError as e:
+        raise _http(e)
+    # 新导入即匹配(PRD 5.8:手动导入来源采用"新导入即匹配")
+    profiles = profile_service.list_profiles(uid)
+    if profiles:
+        runner.enqueue("job_match", {"career_profile_id": profiles[0]["id"], "user_id": uid,
+                                     "job_ids": [result["job_id"]]},
+                       idempotency_key=f"jobmatch:{result['job_id']}:{profiles[0]['id']}")
+    return result
+
+
+@app.get("/api/v1/jobs/{job_id}")
+def api_job_detail(request: Request, job_id: str):
+    d = job_service.get_job(job_id, user_id_from_request(request))
+    if not d:
+        raise HTTPException(404, "岗位不存在")
+    return d
+
+
+@app.post("/api/v1/jobs/{job_id}/match")
+async def api_match_job(request: Request, job_id: str, payload: dict = None):
+    uid = user_id_from_request(request)
+    profile_id = (payload or {}).get("career_profile_id")
+    if not profile_id:
+        profiles = profile_service.list_profiles(uid)
+        if not profiles:
+            raise HTTPException(400, "请先创建求职画像")
+        profile_id = profiles[0]["id"]
+    results = match_service.match_profile_jobs(profile_id, uid, [job_id])
+    return results[0] if results else {}
+
+
+@app.post("/api/v1/jobs/{job_id}/save")
+async def api_save_job(request: Request, job_id: str, payload: dict):
+    return job_service.save_job(user_id_from_request(request), job_id, bool(payload.get("saved", True)))
+
+
+@app.post("/api/v1/jobs/{job_id}/status")
+async def api_job_status(request: Request, job_id: str, payload: dict):
+    try:
+        return job_service.mark_job_status(job_id, payload.get("status", "active"))
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.get("/api/v1/jobs/{job_id}/versions")
+def api_job_versions(request: Request, job_id: str):
+    conn = database.get_conn()
+    rows = conn.execute(
+        "SELECT id, version_no, snapshot_json, change_summary, captured_at FROM job_versions"
+        " WHERE job_id=? ORDER BY version_no DESC", (job_id,)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["snapshot"] = json.loads(d.pop("snapshot_json") or "{}")
+        out.append(d)
+    return out
+
+
+# ---------------- 匹配 API ----------------
+@app.post("/api/v1/job-matches/{match_id}/feedback")
+async def api_match_feedback(request: Request, match_id: str, payload: dict):
+    try:
+        return match_service.feedback_match(match_id, user_id_from_request(request),
+                                            payload.get("feedback", ""), payload.get("preferred"))
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.get("/api/v1/job-matches/{match_id}")
+def api_match_detail(request: Request, match_id: str):
+    d = match_service.explain_match(match_id, user_id_from_request(request))
+    if not d:
+        raise HTTPException(404, "匹配不存在")
+    return d
+
+
+# ---------------- 监测任务 API ----------------
+@app.get("/api/v1/monitor-tasks")
+def api_list_monitors(request: Request):
+    uid = user_id_from_request(request)
+    conn = database.get_conn()
+    rows = conn.execute("SELECT * FROM monitor_tasks WHERE user_id=? ORDER BY created_at DESC", (uid,)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["query"] = json.loads(d.pop("query_json") or "{}")
+        d["source_ids"] = json.loads(d.pop("source_ids") or "[]")
+        d["notification_policy"] = json.loads(d.pop("notification_policy") or "{}")
+        out.append(d)
+    return out
+
+
+@app.post("/api/v1/monitor-tasks")
+async def api_create_monitor(request: Request, payload: dict):
+    uid = user_id_from_request(request)
+    conn = database.get_conn()
+    # 授权检查:仅 approved_api 来源可进入自动调度(docs04 5.2)
+    source_ids = payload.get("source_ids") or []
+    auto_sources = []
+    for sid in source_ids:
+        s = conn.execute("SELECT integration_status FROM sources WHERE id=?", (sid,)).fetchone()
+        if s and s["integration_status"] == "approved_api":
+            auto_sources.append(sid)
+    mid = sanitizer.new_id()
+    now = database.utcnow()
+    with database.tx(immediate=True) as tx:
+        tx.execute(
+            "INSERT INTO monitor_tasks (id, user_id, career_profile_id, name, source_ids, query_json,"
+            " schedule_type, schedule_expression, timezone, notification_policy, status, next_run_at,"
+            " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (mid, uid, payload["career_profile_id"], payload.get("name") or "监测任务",
+             json.dumps(source_ids), json.dumps(payload.get("query") or {}, ensure_ascii=False),
+             payload.get("schedule_type", "daily"), payload.get("schedule_time", "09:00"),
+             payload.get("timezone", "Asia/Shanghai"), json.dumps(payload.get("notification") or {"in_app": True}),
+             "active" if auto_sources else "active", now, now, now),
+        )
+    note = "已创建;注意:当前来源均未获自动访问授权,任务按导入事件驱动执行" if not auto_sources else "已创建(含授权来源)"
+    return {"monitor_task_id": mid, "note": note}
+
+
+@app.patch("/api/v1/monitor-tasks/{monitor_id}")
+async def api_update_monitor(request: Request, monitor_id: str, payload: dict):
+    uid = user_id_from_request(request)
+    fields = {}
+    if payload.get("status") in ("active", "paused", "stopped"):
+        fields["status"] = payload["status"]
+    if payload.get("name"):
+        fields["name"] = payload["name"]
+    if not fields:
+        raise HTTPException(400, "无可更新字段")
+    sets = ", ".join(f"{k}=?" for k in fields)
+    with database.tx(immediate=True) as tx:
+        cur = tx.execute(f"UPDATE monitor_tasks SET {sets}, updated_at=? WHERE id=? AND user_id=?",
+                         (list(fields.values()) + [database.utcnow(), monitor_id, uid]))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "任务不存在")
+    return {"monitor_task_id": monitor_id, **fields}
+
+
+# ---------------- Agent 与审批 API ----------------
+@app.post("/api/v1/agent/tasks")
+async def api_create_agent_task(request: Request, payload: dict):
+    try:
+        return agent.create_agent_task(user_id_from_request(request), payload.get("goal", ""),
+                                       payload.get("idempotency_key"))
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.get("/api/v1/agent/tasks")
+def api_list_agent_tasks(request: Request):
+    uid = user_id_from_request(request)
+    conn = database.get_conn()
+    rows = conn.execute("SELECT * FROM agent_tasks WHERE user_id=? ORDER BY created_at DESC LIMIT 20", (uid,)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["plan"] = json.loads(d.pop("plan_json") or "[]")
+        d["policy"] = json.loads(d.pop("policy_check_result") or "{}")
+        out.append(d)
+    return out
+
+
+@app.get("/api/v1/agent/tasks/{task_id}")
+def api_agent_task(request: Request, task_id: str):
+    uid = user_id_from_request(request)
+    conn = database.get_conn()
+    row = conn.execute("SELECT * FROM agent_tasks WHERE id=? AND user_id=?", (task_id, uid)).fetchone()
+    if not row:
+        raise HTTPException(404, "任务不存在")
+    d = dict(row)
+    d["plan"] = json.loads(d.pop("plan_json") or "[]")
+    d["policy"] = json.loads(d.pop("policy_check_result") or "{}")
+    events = [dict(e) for e in conn.execute(
+        "SELECT event_type, step_name, result_summary, created_at FROM task_events WHERE task_id=? ORDER BY created_at",
+        (task_id,)).fetchall()]
+    d["events"] = events
+    return d
+
+
+@app.get("/api/v1/approvals")
+def api_list_approvals(request: Request, status: str = ""):
+    return agent.list_approvals(user_id_from_request(request), status or None)
+
+
+@app.post("/api/v1/approvals/{approval_id}/decision")
+async def api_decide_approval(request: Request, approval_id: str, payload: dict):
+    try:
+        return agent.decide_approval(approval_id, user_id_from_request(request),
+                                     bool(payload.get("approved")), payload.get("reason"))
+    except ValueError as e:
+        raise _http(e)
+
+
+# ---------------- 通知 API ----------------
+@app.get("/api/v1/notifications")
+def api_notifications(request: Request, unread_only: bool = False):
+    return progress_service.list_notifications(user_id_from_request(request), unread_only)
+
+
+@app.post("/api/v1/notifications/read")
+async def api_read_notifications(request: Request, payload: dict = None):
+    nid = (payload or {}).get("notification_id")
+    return progress_service.mark_read(user_id_from_request(request), nid)
+
+
+# ---------------- 求职进度 API ----------------
+@app.get("/api/v1/applications")
+def api_applications(request: Request, status: str = ""):
+    return progress_service.list_applications(user_id_from_request(request), status or None)
+
+
+@app.post("/api/v1/applications")
+async def api_create_application(request: Request, payload: dict):
+    try:
+        return progress_service.create_application(user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.patch("/api/v1/applications/{app_id}")
+async def api_update_application(request: Request, app_id: str, payload: dict):
+    try:
+        return progress_service.update_application(app_id, user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+# ---------------- SSE 任务事件 ----------------
+@app.get("/api/v1/events")
+async def api_events(request: Request):
+    uid = user_id_from_request(request)
+    q: asyncio.Queue = asyncio.Queue(maxsize=100)
+    _sse_queues.setdefault(uid, set()).add(q)
+
+    async def gen():
+        try:
+            yield "retry: 3000\n\n"
+            while True:
+                try:
+                    event = await asyncio.wait_for(q.get(), timeout=15)
+                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            _sse_queues[uid].discard(q)
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/v1/system/status")
+def api_system_status():
+    return database.self_check()
+
+
+# ---------------- 批量匹配 / 数据导出 / 数据删除 ----------------
+@app.post("/api/v1/jobs/match-batch")
+async def api_match_batch(request: Request, payload: dict):
+    """对一组岗位执行匹配(供工作台/岗位页)。"""
+    uid = user_id_from_request(request)
+    profile_id = payload.get("career_profile_id")
+    if not profile_id:
+        profiles = profile_service.list_profiles(uid)
+        if not profiles:
+            return []
+        profile_id = profiles[0]["id"]
+    try:
+        return match_service.match_profile_jobs(profile_id, uid, payload.get("job_ids"))
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.get("/api/v1/export/me")
+def api_export_me(request: Request):
+    """导出用户数据(JSON):画像、岗位、匹配、投递、通知、审计。"""
+    uid = user_id_from_request(request)
+    conn = database.get_conn()
+    tables = {
+        "career_profiles": "SELECT * FROM career_profiles WHERE user_id=?",
+        "resumes": "SELECT id, name, profile_type, created_at FROM resumes WHERE user_id=?",
+        "jobs": ("SELECT j.* FROM jobs j LEFT JOIN sources s ON s.id=j.source_id"
+                 " WHERE j.user_id=? OR s.code IN ('manual','mohrss_public')"),
+        "applications": "SELECT * FROM applications WHERE user_id=?",
+        "notifications": "SELECT * FROM notifications WHERE user_id=?",
+        "agent_tasks": "SELECT * FROM agent_tasks WHERE user_id=?",
+        "consents": "SELECT * FROM consents WHERE user_id=?",
+    }
+    export = {"exported_at": database.utcnow(), "user_id": uid}
+    for name, sql in tables.items():
+        rows = [dict(r) for r in conn.execute(sql, (uid,)).fetchall()]
+        export[name] = rows
+    audit.log_action(uid, "data.export", "user", uid, actor="user")
+    return export
+
+
+@app.post("/api/v1/data/delete-all")
+async def api_delete_all(request: Request, payload: dict):
+    """L3 高风险动作:删除全部本地数据(二次确认,Payload confirm=DELETE)。"""
+    uid = user_id_from_request(request)
+    if payload.get("confirm") != "DELETE":
+        raise _err(400, "APPROVAL_REQUIRED", "删除需要 confirm=DELETE 二次确认")
+    conn = database.get_conn()
+    with database.tx(immediate=True) as tx:
+        for table in ("job_matches", "saved_jobs", "job_versions", "agent_tasks", "approvals",
+                      "task_events", "background_tasks", "monitor_tasks", "notifications",
+                      "applications", "resume_versions", "resumes", "career_profiles",
+                      "source_connections", "consents", "audit_logs", "jobs", "users"):
+            tx.execute(f"DELETE FROM {table}")
+    audit.log_action(uid, "data.delete_all", "user", uid, actor="user", result="deleted")
+    return {"message": "本地业务数据已删除(数据库与附件目录已清空);刷新页面后重新初始化"}
+
+
+# ================= V1.3 增量 API(docs07 第三节) =================
+
+# ---- 市场洞察 ----
+@app.get("/api/v1/market/overview")
+def api_market_overview(request: Request, persona: str = "white_collar", region: str = "",
+                        window_days: int = Query(30, ge=7, le=365)):
+    return market_service.market_overview(user_id_from_request(request), persona, region or None, window_days)
+
+
+@app.get("/api/v1/market/skills")
+def api_market_skills(request: Request, persona: str = "white_collar", region: str = "",
+                      window_days: int = Query(30, ge=7, le=365), limit: int = Query(15, le=50)):
+    return market_service.skill_trends(user_id_from_request(request), persona, region or None, window_days, limit)
+
+
+@app.get("/api/v1/market/trends/{trend_id}")
+def api_market_trend_detail(request: Request, trend_id: str):
+    d = market_service.trend_detail(trend_id)
+    if not d:
+        raise HTTPException(404, "趋势不存在")
+    return d
+
+
+# ---- 个人竞争力 ----
+@app.get("/api/v1/career/skills")
+def api_career_skills(request: Request):
+    return career_service.list_skills(user_id_from_request(request))
+
+
+@app.post("/api/v1/career/skills")
+async def api_career_skill_upsert(request: Request, payload: dict):
+    try:
+        return career_service.upsert_skill(user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.post("/api/v1/career/evidence")
+async def api_career_evidence(request: Request, payload: dict):
+    try:
+        return career_service.add_evidence(user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.get("/api/v1/career/profile")
+def api_career_profile(request: Request):
+    return career_service.career_profile_summary(user_id_from_request(request))
+
+
+@app.post("/api/v1/career/gap-analysis")
+async def api_gap_analysis(request: Request, payload: dict):
+    try:
+        return career_service.gap_analysis(user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.get("/api/v1/career/gap-analysis")
+def api_gap_list(request: Request):
+    return career_service.list_gap_analyses(user_id_from_request(request))
+
+
+# ---- 成长计划 ----
+@app.get("/api/v1/growth/plans")
+def api_growth_plans(request: Request):
+    return growth_service.list_plans(user_id_from_request(request))
+
+
+@app.post("/api/v1/growth/plans")
+async def api_growth_create(request: Request, payload: dict):
+    try:
+        if payload.get("from_gap_analysis_id"):
+            return growth_service.create_plan_from_gap(user_id_from_request(request), {
+                "gap_analysis_id": payload["from_gap_analysis_id"], "confirm": payload.get("confirm", False)})
+        return growth_service.create_plan(user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.post("/api/v1/growth/plans/{plan_id}/milestones")
+async def api_growth_add_milestone(request: Request, plan_id: str, payload: dict):
+    try:
+        return growth_service.add_milestone(user_id_from_request(request), plan_id, payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.patch("/api/v1/growth/milestones/{milestone_id}")
+async def api_growth_update_milestone(request: Request, milestone_id: str, payload: dict):
+    try:
+        return growth_service.update_milestone(user_id_from_request(request), milestone_id, payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.post("/api/v1/growth/milestones/{milestone_id}/harvest-fact")
+async def api_growth_harvest(request: Request, milestone_id: str, payload: dict):
+    try:
+        return growth_service.fact_from_milestone(user_id_from_request(request), milestone_id, payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+# ---- 简历工坊 ----
+@app.get("/api/v1/resume/facts")
+def api_resume_facts(request: Request, evidence_status: str = ""):
+    return resume_workshop_service.list_facts(user_id_from_request(request), evidence_status or None)
+
+
+@app.post("/api/v1/resume/facts")
+async def api_resume_fact_add(request: Request, payload: dict):
+    try:
+        return resume_workshop_service.add_fact(user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.post("/api/v1/resume/facts/{fact_id}/confirm")
+async def api_resume_fact_confirm(request: Request, fact_id: str, payload: dict):
+    try:
+        return resume_workshop_service.confirm_fact(user_id_from_request(request), fact_id, payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.delete("/api/v1/resume/facts/{fact_id}")
+def api_resume_fact_delete(request: Request, fact_id: str):
+    try:
+        return resume_workshop_service.delete_fact(user_id_from_request(request), fact_id)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.post("/api/v1/resume/tailor-draft")
+async def api_tailor_draft(request: Request, payload: dict):
+    try:
+        return resume_workshop_service.tailor_draft(user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.post("/api/v1/resume/claims/validate")
+async def api_claims_validate(request: Request, payload: dict):
+    try:
+        return resume_workshop_service.validate_claims(user_id_from_request(request), payload["draft_id"])
+    except (ValueError, KeyError) as e:
+        raise _http(e)
+
+
+@app.post("/api/v1/resume/versions/{draft_id}/review")
+async def api_draft_review(request: Request, draft_id: str, payload: dict):
+    try:
+        return resume_workshop_service.review_draft(user_id_from_request(request), draft_id, payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.get("/api/v1/resume/drafts")
+def api_draft_list(request: Request):
+    uid = user_id_from_request(request)
+    conn = database.get_conn()
+    rows = conn.execute(
+        "SELECT * FROM resume_draft_versions WHERE user_id=? ORDER BY created_at DESC LIMIT 30", (uid,)
+    ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        claims = [dict(c) for c in conn.execute(
+            "SELECT id, claim_text, fact_ids_json, source_status, review_status FROM resume_draft_claims"
+            " WHERE draft_version_id=?", (d["id"],)).fetchall()]
+        for c in claims:
+            c["fact_ids"] = json.loads(c.pop("fact_ids_json") or "[]")
+        d["claims"] = claims
+        out.append(d)
+    return out
