@@ -1,0 +1,182 @@
+"""AI 模型配置服务:API 地址/Key/模型名 本地存储;LLM 客户端工厂。
+
+- 配置存 SQLite(ai_config 表),API Key 以本机密钥混淆存储(不上传、不进日志/审计);
+- LLM 仅接收完成当前任务的最小字段(合规约束);
+- 兼容 OpenAI 兼容接口(/chat/completions),便于接入各类模型服务。
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+
+import httpx
+
+from ..db import database
+from ..security import audit, sanitizer
+
+_MACHINE_KEY = None
+
+
+def _machine_key() -> bytes:
+    """本机混淆密钥(非高安全存储;正式部署应使用系统凭证库)。"""
+    global _MACHINE_KEY
+    if _MACHINE_KEY is None:
+        raw = os.environ.get("JOBPILOT_SECRET", "jobpilot-local-secret-v1")
+        _MACHINE_KEY = raw.encode("utf-8")[:32].ljust(32, b"0")
+    return _MACHINE_KEY
+
+
+def _mask_store(key_plain: str) -> str:
+    data = key_plain.encode("utf-8")
+    enc = bytes(b ^ k for b, k in zip(data, _machine_key()))
+    return base64.b64encode(enc).decode("ascii")
+
+
+def _mask_load(stored: str | None) -> str | None:
+    if not stored:
+        return None
+    try:
+        enc = base64.b64decode(stored)
+        return bytes(b ^ k for b, k in zip(enc, _machine_key())).decode("utf-8")
+    except Exception:
+        return None
+
+
+def init_ai_config_table(conn) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS ai_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            provider TEXT NOT NULL DEFAULT 'openai_compatible',
+            base_url TEXT NOT NULL DEFAULT '',
+            api_key_stored TEXT,
+            model TEXT NOT NULL DEFAULT '',
+            temperature REAL NOT NULL DEFAULT 0.3,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            last_test_at TEXT,
+            last_test_ok INTEGER,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+
+
+def get_config(mask_key: bool = True) -> dict:
+    conn = database.get_conn()
+    row = conn.execute("SELECT * FROM ai_config WHERE id=1").fetchone()
+    if not row:
+        return {"provider": "openai_compatible", "base_url": "", "model": "",
+                "temperature": 0.3, "enabled": False, "has_api_key": False}
+    d = dict(row)
+    has_key = bool(d.get("api_key_stored"))
+    out = {
+        "provider": d["provider"],
+        "base_url": d["base_url"],
+        "model": d["model"],
+        "temperature": d["temperature"],
+        "enabled": bool(d["enabled"]),
+        "has_api_key": has_key,
+        "last_test_at": d.get("last_test_at"),
+        "last_test_ok": bool(d["last_test_ok"]) if d.get("last_test_ok") is not None else None,
+    }
+    if not mask_key and has_key:
+        out["api_key"] = _mask_load(d["api_key_stored"])
+    return out
+
+
+def save_config(user_id: str, payload: dict) -> dict:
+    base_url = (payload.get("base_url") or "").strip().rstrip("/")
+    model = (payload.get("model") or "").strip()
+    if base_url and not base_url.startswith(("http://", "https://")):
+        raise ValueError("API 地址必须以 http(s):// 开头")
+    if base_url:
+        base_url = sanitizer.validate_source_url(base_url + "/models")[:-len("/models")]
+    enabled = bool(payload.get("enabled"))
+    if enabled and (not base_url or not model):
+        raise ValueError("启用 AI 前必须填写 API 地址与模型名")
+    conn = database.get_conn()
+    now = database.utcnow()
+    existing = conn.execute("SELECT api_key_stored FROM ai_config WHERE id=1").fetchone()
+    key_stored = existing["api_key_stored"] if existing else None
+    new_key = payload.get("api_key")
+    if new_key:  # 用户提供新 Key 才覆盖;留空沿用旧 Key
+        key_stored = _mask_store(new_key.strip())
+    if enabled and not key_stored and payload.get("require_key", True):
+        pass  # 部分本地服务(如 ollama)无需 Key
+    with database.tx(immediate=True) as tx:
+        if existing:
+            tx.execute(
+                "UPDATE ai_config SET provider=?, base_url=?, api_key_stored=?, model=?, temperature=?,"
+                " enabled=?, updated_at=? WHERE id=1",
+                (payload.get("provider") or "openai_compatible", base_url, key_stored, model,
+                 float(payload.get("temperature") or 0.3), 1 if enabled else 0, now),
+            )
+        else:
+            tx.execute(
+                "INSERT INTO ai_config (id, provider, base_url, api_key_stored, model, temperature, enabled,"
+                " updated_at) VALUES (1,?,?,?,?,?,?,?)",
+                (payload.get("provider") or "openai_compatible", base_url, key_stored, model,
+                 float(payload.get("temperature") or 0.3), 1 if enabled else 0, now),
+            )
+    audit.log_action(user_id, "ai.config.save", "ai_config", "1",
+                     detail=f"enabled={enabled} model={model}", actor="user")
+    return get_config()
+
+
+async def test_connection(user_id: str) -> dict:
+    """测试连通性:发送 1 token 的最小请求。"""
+    cfg = get_config(mask_key=False)
+    if not cfg.get("base_url") or not cfg.get("model"):
+        raise ValueError("请先填写 API 地址与模型名")
+    headers = {}
+    if cfg.get("api_key"):
+        headers["Authorization"] = f"Bearer {cfg['api_key']}"
+    body = {
+        "model": cfg["model"],
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+        "temperature": 0,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.post(f"{cfg['base_url']}/chat/completions",
+                                  headers=headers, json=body)
+            ok = r.status_code == 200
+            detail = "连接成功" if ok else f"HTTP {r.status_code}: {r.text[:150]}"
+    except Exception as e:
+        ok, detail = False, str(e)[:200]
+    conn = database.get_conn()
+    conn.execute("UPDATE ai_config SET last_test_at=?, last_test_ok=? WHERE id=1",
+                 (database.utcnow(), 1 if ok else 0))
+    conn.commit()
+    audit.log_action(user_id, "ai.config.test", "ai_config", "1",
+                     result="ok" if ok else "failed", actor="user")
+    return {"ok": ok, "detail": detail}
+
+
+async def chat(messages: list[dict], max_tokens: int = 800, temperature: float | None = None) -> str | None:
+    """内部 LLM 调用入口(合规:仅传最小必要字段;未启用返回 None,调用方回退规则引擎)。"""
+    cfg = get_config(mask_key=False)
+    if not cfg.get("enabled") or not cfg.get("base_url") or not cfg.get("model"):
+        return None
+    headers = {"Content-Type": "application/json"}
+    if cfg.get("api_key"):
+        headers["Authorization"] = f"Bearer {cfg['api_key']}"
+    body = {
+        "model": cfg["model"],
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature if temperature is not None else cfg.get("temperature", 0.3),
+    }
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            r = await client.post(f"{cfg['base_url']}/chat/completions",
+                                  headers=headers, json=body)
+            r.raise_for_status()
+            data = r.json()
+            return data["choices"][0]["message"]["content"]
+    except Exception as e:
+        from ..security import sanitize_for_log
+        print(f"[ai] 调用失败: {sanitize_for_log(str(e), 150)}")
+        return None

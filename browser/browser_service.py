@@ -43,9 +43,10 @@ def find_browser_binary(explicit: str | None = None) -> str | None:
 class BrowserSession:
     """一个隔离浏览器会话(单实例模型)。"""
 
-    def __init__(self, profile_id: str, binary: str):
+    def __init__(self, profile_id: str, binary: str, headless: bool = False):
         self.profile_id = profile_id
         self.binary = binary
+        self.headless = headless
         self.profile_dir = config.DATA_DIR / "browser-profiles" / profile_id
         self.process = None
         self.cdp: CDPClient | None = None
@@ -67,10 +68,13 @@ class BrowserSession:
             "--no-default-browser-check",
             "--disable-crash-reporter",
             "--disable-features=Translate",
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--headless=new",   # 后台一律无头:真实画面通过应用端实时画面展示
+            "--disable-gpu",
+            "--window-size=1366,900",
             "about:blank",
         ]
-        if sys.platform == "win32":
-            args.insert(1, "--no-sandbox")  # detached 模式下必需(实测验证)
         popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
                         "stdin": subprocess.DEVNULL, "close_fds": True}
         if sys.platform == "win32":
@@ -155,10 +159,11 @@ class BrowserSession:
             "profile_id": self.profile_id,
             "binary": self.binary,
             "running": running,
+            "headless": True,  # 后台固定无头;真实画面经应用端实时画面展示
             "cdp_connected": bool(self.cdp and running),
             "uptime_seconds": int(time.time() - self.started_at) if self.started_at and running else None,
             "profile_dir": str(self.profile_dir),
-            "security": "CDP 仅绑定 127.0.0.1 随机端口;endpoint 仅存内存;独立 Profile 非用户日常浏览器",
+            "security": "无头运行;CDP 仅绑定 127.0.0.1 随机端口;endpoint 仅存内存;独立 Profile",
         }
 
     def _alive_check(self) -> bool:
@@ -187,7 +192,8 @@ class BrowserManager:
         self.session: BrowserSession | None = None
         self._lock = asyncio.Lock()
 
-    async def start(self, binary: str | None = None, user_id: str | None = None) -> dict:
+    async def start(self, binary: str | None = None, user_id: str | None = None,
+                    headless: bool = False) -> dict:
         async with self._lock:
             if self.session and self.session.status()["running"]:
                 st = self.session.status()
@@ -196,10 +202,11 @@ class BrowserManager:
             if not b:
                 raise ValueError("未找到本机 Chromium/Chrome;请安装后重试或在设置中指定路径")
             profile_id = "isolated-default"
-            self.session = BrowserSession(profile_id, b)
+            self.session = BrowserSession(profile_id, b, headless=headless)
             result = await self.session.start()
             if user_id:
-                audit.log_action(user_id, "browser.start", "browser_profile", profile_id, actor="user")
+                audit.log_action(user_id, "browser.start", "browser_profile", profile_id,
+                                 detail=f"headless={headless}", actor="user")
             return {"ok": True, **result, **self.session.status()}
 
     def stop(self, user_id: str | None = None) -> dict:
@@ -212,15 +219,16 @@ class BrowserManager:
 
     def status(self) -> dict:
         if not self.session:
-            return {"running": False, "profile_id": None,
+            return {"running": False, "profile_id": None, "headless": None,
                     "binary": find_browser_binary(),
                     "security": "CDP 仅绑定 127.0.0.1 随机端口;endpoint 仅存内存;独立 Profile"}
         return self.session.status()
 
-    def targets(self) -> list[dict]:
-        if not self.session or not self.session.cdp:
+    def session_cdp(self):
+        s = self.session
+        if not s or not s.cdp:
             raise ValueError("浏览器未启动或 CDP 未连接")
-        return self.session.cdp.targets()
+        return s
 
     def remove_profile(self, user_id: str | None = None) -> dict:
         if not self.session:

@@ -29,7 +29,9 @@ ALLOWED_METHODS = {
     "DOM.querySelector",
     "DOM.querySelectorAll",
     "DOM.getOuterHTML",
-    "Runtime.evaluate",  # 仅限 browser_service 传入审核过的固定表达式
+    "Input.dispatchMouseEvent",   # 受控:仅面板坐标点击/滚轮
+    "Input.dispatchKeyEvent",     # 受控:仅面板文本字符事件
+    "Runtime.evaluate",           # 仅限 browser_service/routes 审核过的固定模板
 }
 # 永久禁用(docs02 5.4)
 FORBIDDEN_PREFIXES = (
@@ -45,6 +47,17 @@ def is_allowed(method: str) -> bool:
     return method in ALLOWED_METHODS
 
 
+def _same_url(a: str, b: str) -> bool:
+    """URL 归一化比较(忽略尾部斜杠与 fragment)。"""
+    from urllib.parse import urlparse
+
+    pa, pb = urlparse(a), urlparse(b)
+    if pa.netloc.replace("www.", "") != pb.netloc.replace("www.", ""):
+        return False
+    na, nb = (pa.path or "/").rstrip("/"), (pb.path or "/").rstrip("/")
+    return na == nb and (pa.query or "") == (pb.query or "")
+
+
 class CDPClient:
     """单连接 CDP 客户端:请求多路复用 + 事件回调。"""
 
@@ -56,6 +69,7 @@ class CDPClient:
         self._event_handlers: dict[str, list] = {}
         self._reader_task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
+        self._sessions: dict[str, str] = {}  # targetId -> flat sessionId 缓存,避免重复 attach
 
     async def connect(self) -> None:
         self._conn = await websockets.connect(self._ws_url, max_size=50 * 1024 * 1024)
@@ -75,6 +89,7 @@ class CDPClient:
             except Exception:
                 pass
         self._conn = None
+        self._sessions.clear()
         log.info("CDP 连接关闭")
 
     def on(self, event: str, handler) -> None:
@@ -147,19 +162,88 @@ class CDPClient:
         await self.close()
 
     async def attach(self, target_id: str) -> str:
-        """附加到页面 target,返回 flat sessionId(page-level 命令需要)。"""
+        """附加到页面 target,返回 flat sessionId。缓存复用,避免重复 attach 触发页面刷新。"""
+        cached = self._sessions.get(target_id)
+        if cached:
+            return cached
         r = await self.send("Target.attachToTarget", {"targetId": target_id, "flatten": True})
-        return r["sessionId"]
+        sid = r["sessionId"]
+        self._sessions[target_id] = sid
+        return sid
+
+    async def navigate_if_needed(self, session_id: str, url: str) -> dict | None:
+        """目标 URL 已在当前页时跳过导航,避免重复导航造成的页面刷新循环。"""
+        cur = await self.current_url(session_id)
+        if cur and _same_url(cur, url):
+            return None
+        return await self.send("Page.navigate", {"url": url}, session_id=session_id)
 
     async def navigate(self, session_id: str, url: str) -> dict:
         return await self.send("Page.navigate", {"url": url}, session_id=session_id)
 
+    async def current_url(self, session_id: str) -> str | None:
+        """读取当前页面 URL(不触发导航)。"""
+        try:
+            r = await self.send("Runtime.evaluate",
+                                {"expression": "location.href", "returnByValue": True},
+                                session_id=session_id, timeout=5)
+            return r.get("result", {}).get("value")
+        except Exception:
+            return None
+
     async def open_tab(self, url: str) -> dict:
         return await self.send("Target.createTarget", {"url": url})
 
-    async def screenshot(self, session_id: str) -> str:
-        r = await self.send("Page.captureScreenshot", {"format": "png"}, session_id=session_id)
+    async def screenshot(self, session_id: str, quality: int = 60) -> str:
+        """JPEG 截图(base64),用于实时画面轮询(比 PNG 小很多)。"""
+        r = await self.send("Page.captureScreenshot",
+                            {"format": "jpeg", "quality": quality},
+                            session_id=session_id, timeout=10)
         return r.get("data", "")
+
+    async def mouse_event(self, session_id: str, kind: str, x: int, y: int,
+                          button: str = "left", click_count: int = 1) -> dict:
+        """真实鼠标事件(mousePressed/mouseReleased/mouseWheel),用于画面点击。"""
+        if kind == "wheel":
+            return await self.send("Input.dispatchMouseEvent",
+                                   {"type": "mouseWheel", "x": x, "y": y,
+                                    "deltaX": 0, "deltaY": 300},
+                                   session_id=session_id, timeout=8)
+        return await self.send("Input.dispatchMouseEvent",
+                               {"type": kind, "x": x, "y": y, "button": button,
+                                "clickCount": click_count},
+                               session_id=session_id, timeout=8)
+
+    async def key_event(self, session_id: str, text: str) -> dict:
+        """真实键盘输入(逐字符 char 事件;支持中文),用于画面输入框。"""
+        results = []
+        for ch in text:
+            r = await self.send("Input.dispatchKeyEvent",
+                                {"type": "char", "text": ch},
+                                session_id=session_id, timeout=5)
+            results.append(r)
+        return {"ok": True, "chars": len(results)}
+
+    async def viewport(self, session_id: str) -> dict:
+        """读取页面布局尺寸(用于坐标换算)。"""
+        r = await self.send("Runtime.evaluate",
+                            {"expression": "JSON.stringify({w:window.innerWidth,h:window.innerHeight,"
+                                           "pw:document.documentElement.scrollWidth,"
+                                           "ph:document.documentElement.scrollHeight,"
+                                           "sy:window.scrollY})",
+                             "returnByValue": True},
+                            session_id=session_id, timeout=5)
+        try:
+            return json.loads(r.get("result", {}).get("value", "{}"))
+        except json.JSONDecodeError:
+            return {}
+
+    async def scroll_to(self, session_id: str, y: int) -> dict:
+        await self.send("Runtime.evaluate",
+                        {"expression": f"window.scrollTo(0,{int(y)})",
+                         "returnByValue": True},
+                        session_id=session_id, timeout=5)
+        return {"ok": True}
 
     async def outer_html(self, session_id: str, selector: str = "body") -> str:
         """读取指定页面可见 DOM(白名单审核用途:仅由 BrowserService 调用)。"""
@@ -169,3 +253,55 @@ class CDPClient:
                                session_id=session_id)
         r = await self.send("DOM.getOuterHTML", {"nodeId": node["nodeId"]}, session_id=session_id)
         return r.get("outerHTML", "")
+
+    # ---- 受控页面动作(固定模板 + 参数化 selector;不执行用户提供的任意 JS) ----
+    # 模板在服务端审核固定;selector/text 仅作为数据经 JSON.stringify 注入,无注入面。
+    _CLICK_TMPL = (
+        "(() => { const el = document.querySelector(__SEL__);"
+        " if (!el) return JSON.stringify({ok:false, error:'selector 未命中'});"
+        " el.scrollIntoView({block:'center'}); el.click();"
+        " return JSON.stringify({ok:true, clicked:(el.textContent||el.value||el.tagName||'').toString().slice(0,60)}); })()"
+    )
+    _TYPE_TMPL = (
+        "(() => { const el = document.querySelector(__SEL__);"
+        " if (!el) return JSON.stringify({ok:false, error:'selector 未命中'});"
+        " el.focus(); el.value = __TEXT__;"
+        " el.dispatchEvent(new Event('input', {bubbles:true}));"
+        " el.dispatchEvent(new Event('change', {bubbles:true}));"
+        " return JSON.stringify({ok:true}); })()"
+    )
+    _TEXT_TMPL = (
+        "(() => { const el = document.querySelector(__SEL__);"
+        " if (!el) return JSON.stringify({ok:false, error:'selector 未命中'});"
+        " return JSON.stringify({ok:true, text:(el.innerText||'').slice(0,3000)}); })()"
+    )
+
+    def _build_eval(self, tmpl: str, **subs) -> str:
+        expr = tmpl
+        for k, v in subs.items():
+            expr = expr.replace(k, json.dumps(v, ensure_ascii=False))
+        return expr
+
+    async def click(self, session_id: str, selector: str) -> dict:
+        """点击页面元素:固定审核模板 + 参数化 selector(Web 面板同步到网页点击)。"""
+        expr = self._build_eval(self._CLICK_TMPL, __SEL__=selector)
+        r = await self.send("Runtime.evaluate",
+                            {"expression": expr, "returnByValue": True},
+                            session_id=session_id, timeout=10)
+        return json.loads(r.get("result", {}).get("value", '{"ok":false,"error":"no result"}'))
+
+    async def type_text(self, session_id: str, selector: str, text: str) -> dict:
+        """向输入框写入文本(触发 input/change 事件)。"""
+        expr = self._build_eval(self._TYPE_TMPL, __SEL__=selector, __TEXT__=text)
+        r = await self.send("Runtime.evaluate",
+                            {"expression": expr, "returnByValue": True},
+                            session_id=session_id, timeout=10)
+        return json.loads(r.get("result", {}).get("value", '{"ok":false,"error":"no result"}'))
+
+    async def read_text(self, session_id: str, selector: str) -> dict:
+        """读取元素可见文本。"""
+        expr = self._build_eval(self._TEXT_TMPL, __SEL__=selector)
+        r = await self.send("Runtime.evaluate",
+                            {"expression": expr, "returnByValue": True},
+                            session_id=session_id, timeout=10)
+        return json.loads(r.get("result", {}).get("value", '{"ok":false,"error":"no result"}'))

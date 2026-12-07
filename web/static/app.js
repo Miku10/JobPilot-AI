@@ -1,4 +1,4 @@
-﻿/* JobPilot AI 应用前端(原生 JavaScript,无构建链) */
+/* JobPilot AI 应用前端(原生 JavaScript,无构建链) */
 "use strict";
 
 const API = "/api/v1";
@@ -845,22 +845,39 @@ async function renderSources() {
     <div class="card panel" style="margin-top:16px">
       <div class="panel-head">
         <h3>Python BrowserService 本地浏览器模块</h3>
-        ${browser.running ? '<span class="tag green">运行中</span>' : '<span class="tag gray">未启动</span>'}
+        ${browser.running ? '<span class="tag green">运行中' + (browser.headless ? " · 无头" : "") + '</span>' : '<span class="tag gray">未启动</span>'}
       </div>
       <div style="display:flex;gap:14px;align-items:flex-start">
         <div class="agent-badge">⌘</div>
         <div style="flex:1">
           <strong style="font-size:12px">隔离 Chrome Profile + Python WebSocket CDP</strong>
-          <p class="note" style="line-height:1.8">独立 Profile(非日常浏览器);CDP 仅绑定 127.0.0.1 随机端口,endpoint 只存内存;白名单能力(导航/截图/读取可见 DOM);Cookie、存储导出与任意脚本注入永久禁用。${browser.binary ? `<br/>二进制: ${esc(browser.binary)}` : "<br/>未找到浏览器,请安装 chromium"}${browser.running && browser.uptime_seconds != null ? `<br/>已运行 ${browser.uptime_seconds} 秒` : ""}</p>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
-            ${!browser.running
-              ? '<button class="btn btn-primary btn-sm" onclick="browserStart()">启动隔离浏览器</button>'
-              : `<button class="btn btn-secondary btn-sm" onclick="browserTargets()">查看标签页</button>
-                 <button class="btn btn-quiet btn-sm" onclick="browserNav()">打开链接</button>
-                 <button class="btn btn-quiet btn-sm" onclick="browserRead()">读取当前页面</button>
-                 <button class="btn btn-danger btn-sm" onclick="browserStop()">停止并断开</button>
-                 <button class="btn btn-danger btn-sm" onclick="browserWipe()">删除 Profile</button>`}
+          <p class="note" style="line-height:1.8">独立 Profile(非日常浏览器);CDP 仅绑定 127.0.0.1 随机端口,endpoint 只存内存;白名单能力(导航/点击/输入/读取可见 DOM);Cookie、存储导出与任意脚本注入永久禁用。无头模式适合云端/服务器部署(无显示器)。${browser.binary ? `<br/>二进制: ${esc(browser.binary)}` : "<br/>未找到浏览器,请安装 chromium"}${browser.running && browser.uptime_seconds != null ? `<br/>已运行 ${browser.uptime_seconds} 秒` : ""}</p>
+          ${!browser.running ? `
+          <div style="display:flex;gap:12px;align-items:center;margin-top:10px;flex-wrap:wrap">
+            <label style="display:flex;gap:7px;align-items:center;font-size:11px;font-weight:700;color:#59647b">
+              <input type="checkbox" id="headlessToggle"/> 无头模式(不弹窗,后台运行)
+            </label>
+            <button class="btn btn-primary btn-sm" id="browserStartBtn">启动隔离浏览器</button>
+          </div>` : `
+          <div class="career-filter" style="margin-top:12px">
+            <input id="actUrl" placeholder="页面 URL(http/https)" style="flex:2;min-width:180px"/>
+            <button class="btn btn-secondary btn-sm" id="actNav">打开</button>
           </div>
+          <div class="career-filter">
+            <input id="actSelector" placeholder="CSS selector(如:#kw 或 a:nth-of-type(3))" style="flex:2;min-width:180px"/>
+            <input id="actText" placeholder="输入文本(用于 type)" style="flex:1;min-width:120px"/>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-primary btn-sm" id="actClick">点击元素</button>
+            <button class="btn btn-secondary btn-sm" id="actType">输入文本</button>
+            <button class="btn btn-quiet btn-sm" id="actRead">读取文本</button>
+            <button class="btn btn-primary btn-sm" id="screenOpenBtn">▶ 实时画面(可点击/验证登录)</button>
+            <button class="btn btn-secondary btn-sm" onclick="browserTargets()">标签页</button>
+            <button class="btn btn-danger btn-sm" onclick="browserStop()">停止</button>
+            <button class="btn btn-danger btn-sm" onclick="browserWipe()">删除 Profile</button>
+          </div>
+          <div class="panel-head" style="margin-top:16px"><h3>动作日志</h3><button class="text-link" id="actRefresh">刷新 ↗</button></div>
+          <div id="actLogBox" class="note" style="max-height:180px;overflow:auto;background:#f7f8fc;border-radius:11px;padding:10px 12px"></div>`}
           <div id="browserPanelResult" style="margin-top:12px"></div>
         </div>
       </div>
@@ -903,14 +920,178 @@ async function renderSources() {
       btn.textContent = "同步真实岗位";
     }
   };
+  bindBrowserPanel();
 }
 
-// ---- 本地浏览器模块交互 ----
+// ---- 本地浏览器模块交互(面板内联;无原生弹窗) ----
+async function renderActLog() {
+  const box = document.getElementById("actLogBox");
+  if (!box) return;
+  try {
+    const d = await api("GET", "/browser/actions");
+    box.innerHTML = d.actions.length
+      ? d.actions.map((a) => `<div style="padding:4px 0;border-bottom:1px solid #eef0f5">
+          <span class="${a.ok ? "system-ok" : "system-bad"}">${a.ok ? "✓" : "✕"}</span>
+          <strong>${esc(a.kind)}</strong>
+          <span class="muted">${esc(a.ts)}</span>
+          ${a.detail.selector ? `<span class="muted">· ${esc(a.detail.selector)}</span>` : ""}
+          ${a.detail.url ? `<span class="muted">· ${esc(a.detail.url.slice(0, 50))}</span>` : ""}
+          ${a.error ? `<span style="color:#d9535c">${esc(a.error)}</span>` : ""}
+        </div>`).join("")
+      : "暂无动作记录。点击/输入/读取会记录在这里(含云端部署时的远程操作轨迹)。";
+  } catch { box.textContent = "日志加载失败"; }
+}
+function bindBrowserPanel() {
+  const startBtn = document.getElementById("browserStartBtn");
+  if (startBtn) startBtn.onclick = async () => {
+    startBtn.disabled = true;
+    startBtn.textContent = "启动中…";
+    try {
+      const headless = document.getElementById("headlessToggle")?.checked || false;
+      const r = await api("POST", "/browser/start", { headless });
+      toast(`浏览器已启动(${r.browser || "chromium"}${headless ? " · 无头" : ""});${headless ? "后台运行,可在下方远程操作页面" : "窗口已打开,可在其中手动登录平台"}`);
+      renderPage("sources");
+    } catch (e) { toast(e.message); startBtn.disabled = false; startBtn.textContent = "启动隔离浏览器"; }
+  };
+  const nav = document.getElementById("actNav");
+  if (nav) nav.onclick = async () => {
+    const url = document.getElementById("actUrl").value.trim();
+    if (!url) { toast("请输入 URL"); return; }
+    try { await api("POST", "/browser/navigate", { url }); toast("已打开"); renderActLog(); }
+    catch (e) { toast(e.message); }
+  };
+  const clickBtn = document.getElementById("actClick");
+  if (clickBtn) clickBtn.onclick = async () => {
+    const selector = document.getElementById("actSelector").value.trim();
+    if (!selector) { toast("请输入 selector"); return; }
+    try {
+      const r = await api("POST", "/browser/act/click", { selector });
+      toast(r.ok ? `已点击: ${esc(r.clicked || "")}` : `未命中: ${esc(r.error || "")}`);
+      renderActLog();
+    } catch (e) { toast(e.message); }
+  };
+  const typeBtn = document.getElementById("actType");
+  if (typeBtn) typeBtn.onclick = async () => {
+    const selector = document.getElementById("actSelector").value.trim();
+    const text = document.getElementById("actText").value;
+    if (!selector) { toast("请输入 selector"); return; }
+    try {
+      const r = await api("POST", "/browser/act/type", { selector, text });
+      toast(r.ok ? "已输入并触发 input/change" : `未命中: ${esc(r.error || "")}`);
+      renderActLog();
+    } catch (e) { toast(e.message); }
+  };
+  const readBtn = document.getElementById("actRead");
+  if (readBtn) readBtn.onclick = async () => {
+    const selector = document.getElementById("actSelector").value.trim() || "body";
+    try {
+      const r = await api("POST", "/browser/act/read", { selector });
+      openModal(`
+        <div class="modal-head"><h3>元素文本(${esc(selector)})</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+        <div class="note" style="white-space:pre-wrap;max-height:320px;overflow:auto;background:#f7f8fc;border-radius:11px;padding:12px">${esc((r.text || "(空)").slice(0, 3000))}</div>
+        <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">关闭</button></div>`);
+      renderActLog();
+    } catch (e) { toast(e.message); }
+  };
+  const rf = document.getElementById("actRefresh");
+  if (rf) rf.onclick = renderActLog;
+  const so = document.getElementById("screenOpenBtn");
+  if (so) so.onclick = openScreenMirror;
+  renderActLog();
+}
+
+// ---- 实时画面镜像:截图轮询 + 坐标点击 + 键盘输入(应用内直视并操作远端页面,可验证登录) ----
+let _mirror = null; // {timer, img, vp, modal}
+
+function openScreenMirror() {
+  openModal(`
+    <div class="modal-head"><h3>隔离浏览器 · 实时画面</h3><button class="modal-close" onclick="closeScreenMirror()">×</button></div>
+    <div id="mirrorInfo" class="note" style="margin-bottom:8px">连接中…</div>
+    <div id="mirrorWrap" style="position:relative;background:#0f1526;border-radius:12px;overflow:hidden;user-select:none">
+      <img id="mirrorImg" style="display:block;width:100%;cursor:crosshair" alt="实时画面"/>
+      <div id="mirrorHint" class="note" style="position:absolute;inset:0;display:grid;place-items:center;color:#aab5ff">等待画面…</div>
+    </div>
+    <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center">
+      <input id="mirrorText" placeholder="输入文本(先点击页面输入框聚焦,再输入)" style="flex:1;min-width:160px"/>
+      <button class="btn btn-primary btn-sm" id="mirrorType">键入</button>
+      <button class="btn btn-secondary btn-sm" onclick="mirrorScroll(-1)">↑</button>
+      <button class="btn btn-secondary btn-sm" onclick="mirrorScroll(1)">↓</button>
+      <button class="btn btn-quiet btn-sm" id="mirrorStop">暂停画面</button>
+    </div>
+    <p class="note" style="margin-top:8px">点击画面 = 真实点击远端页面(适合扫码/验证码/登录确认);每次操作记录在动作日志。截图约每 0.8 秒刷新。</p>
+  `);
+  const img = document.getElementById("mirrorImg");
+  const hint = document.getElementById("mirrorHint");
+  const info = document.getElementById("mirrorInfo");
+  _mirror = { timer: null, vp: null, paused: false };
+
+  const refresh = async () => {
+    if (!_mirror || _mirror.paused) return;
+    try {
+      const r = await api("GET", "/browser/screen?quality=55");
+      if (!_mirror) return;
+      _mirror.vp = r.viewport || {};
+      img.src = r.image;
+      hint.style.display = "none";
+      info.innerHTML = `<strong>${esc(r.page_title || "(无标题)")}</strong> · ${esc((r.page_url || "").slice(0, 70))}`;
+    } catch (e) {
+      info.textContent = "画面中断:" + e.message;
+    }
+  };
+  refresh();
+  _mirror.timer = setInterval(refresh, 800);
+
+  img.addEventListener("click", async (ev) => {
+    if (!_mirror || !_mirror.vp) return;
+    const rect = img.getBoundingClientRect();
+    const scaleX = (_mirror.vp.w || rect.width) / rect.width;
+    const scaleY = (_mirror.vp.h || rect.height) / rect.height;
+    const x = Math.round((ev.clientX - rect.left) * scaleX);
+    const y = Math.round((ev.clientY - rect.top) * scaleY);
+    try {
+      await api("POST", "/browser/screen/click", { x, y });
+      toast(`已点击 (${x}, ${y})`);
+      setTimeout(refresh, 400);
+    } catch (e) { toast(e.message); }
+  });
+
+  const typeBtn = document.getElementById("mirrorType");
+  typeBtn.onclick = async () => {
+    const t = document.getElementById("mirrorText").value;
+    if (!t) { toast("先输入文本"); return; }
+    document.getElementById("mirrorText").value = "";
+    try { await api("POST", "/browser/screen/type", { text: t }); toast("已键入(需先点击页面输入框聚焦)"); setTimeout(refresh, 400); }
+    catch (e) { toast(e.message); }
+  };
+  document.getElementById("mirrorText").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); typeBtn.click(); }
+  });
+  document.getElementById("mirrorStop").onclick = () => {
+    if (!_mirror) return;
+    _mirror.paused = !_mirror.paused;
+    document.getElementById("mirrorStop").textContent = _mirror.paused ? "恢复画面" : "暂停画面";
+    if (!_mirror.paused) refresh();
+  };
+}
+
+function mirrorScroll(dir) {
+  if (!_mirror) return;
+  api("POST", "/browser/screen/scroll", { y: dir === 1 ? 0 : -2 })
+    .then(() => setTimeout(() => _mirror && _mirror.timer && null, 50))
+    .catch((e) => toast(e.message));
+  // 滚轮事件走 mouse wheel
+  api("POST", "/browser/screen/scrollwheel", { dy: dir * 300 }).catch(() => {});
+}
+
+function closeScreenMirror() {
+  if (_mirror) { clearInterval(_mirror.timer); _mirror = null; }
+  closeModal();
+}
 window.browserStart = async function () {
-  toast("正在启动隔离浏览器(首次约需数秒)…");
+  toast("正在启动隔离浏览器…");
   try {
     const r = await api("POST", "/browser/start", {});
-    toast(`浏览器已启动(${r.browser || "chromium"});窗口已打开,可在其中手动登录平台`);
+    toast(`浏览器已启动(${r.browser || "chromium"})`);
     renderPage("sources");
   } catch (e) { toast(e.message); }
 };
@@ -918,10 +1099,18 @@ window.browserStop = async function () {
   try { await api("POST", "/browser/stop", {}); toast("浏览器已停止"); renderPage("sources"); }
   catch (e) { toast(e.message); }
 };
-window.browserWipe = async function () {
-  if (!confirm("删除隔离 Profile?其中保存的平台登录状态将被清除。")) return;
-  try { await api("POST", "/browser/profile/remove", {}); toast("Profile 已删除"); renderPage("sources"); }
-  catch (e) { toast(e.message); }
+window.browserWipe = function () {
+  openModal(`
+    <div class="modal-head"><h3>删除隔离 Profile</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+    <p class="note">将删除隔离浏览器 Profile 目录,其中保存的平台登录状态会被清除。此操作不可恢复。</p>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-danger" id="wipeConfirm">确认删除</button>
+    </div>`);
+  document.getElementById("wipeConfirm").onclick = async () => {
+    try { await api("POST", "/browser/profile/remove", {}); closeModal(); toast("Profile 已删除"); renderPage("sources"); }
+    catch (e) { toast(e.message); }
+  };
 };
 window.browserTargets = async function () {
   try {
@@ -932,27 +1121,8 @@ window.browserTargets = async function () {
       <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">关闭</button></div>`);
   } catch (e) { toast(e.message); }
 };
-window.browserNav = function () {
-  const url = prompt("要打开的链接(http/https):", "http://job.mohrss.gov.cn/");
-  if (!url) return;
-  api("POST", "/browser/navigate", { url })
-    .then(() => toast("已在隔离浏览器中打开"))
-    .catch((e) => toast(e.message));
-};
-window.browserRead = async function () {
-  try {
-    const r = await api("POST", "/browser/read-page", {});
-    openModal(`
-      <div class="modal-head"><h3>页面读取(白名单 DOM 命令)</h3><button class="modal-close" onclick="closeModal()">×</button></div>
-      <div class="list-row"><span>页面标题</span><strong>${esc(r.page_title || "—")}</strong></div>
-      <div class="list-row"><span>页面地址</span><span class="note">${esc(r.page_url || "—")}</span></div>
-      <div class="note" style="margin:10px 0">链接骨架(${r.links.length} 条,仅本地展示;不进入模型上下文):</div>
-      <div style="max-height:240px;overflow:auto">${r.links.map((l) => `<div class="list-row"><span class="note" style="min-width:0">${esc(l.text)}</span><a class="text-link" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">打开</a></div>`).join("") || '<p class="note">无链接</p>'}</div>
-      <p class="note">${esc(r.note)}</p>
-      <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">关闭</button></div>`);
-  } catch (e) { toast(e.message); }
-};
 window.connectSource = async function (code) {
+  if (!code) { toast("来源代码缺失"); return; }
   try {
     const r = await api("POST", "/source-connections", { source_code: code, mode: "manual" });
     toast(`已建立可审计的连接记录: ${r.source}(${r.status})`);
@@ -964,10 +1134,13 @@ window.revokeConn = async function (id) {
   catch (e) { toast(e.message); }
 };
 
-// ---------- 设置与隐私(原型结构) ----------
+// ---------- 设置与隐私(原型结构 + AI 配置) ----------
 async function renderSettings() {
   const body = document.getElementById("pageBody");
-  const me = await api("GET", "/me").catch(() => ({}));
+  const [me, ai] = await Promise.all([
+    api("GET", "/me").catch(() => ({})),
+    api("GET", "/ai/config").catch(() => ({})),
+  ]);
   const sys = me.system || {};
   const okRow = (label, val, ok) => `
     <div class="settings-row">
@@ -975,6 +1148,27 @@ async function renderSettings() {
       <span class="${ok ? "system-ok" : "system-bad"}">${esc(val)}</span>
     </div>`;
   body.innerHTML = `
+    <div class="card panel" style="margin-bottom:16px">
+      <div class="panel-head">
+        <h3>AI 模型配置</h3>
+        ${ai.enabled ? '<span class="tag green">已启用</span>' : '<span class="tag gray">未启用(使用内置规则引擎)</span>'}
+      </div>
+      <div class="note" style="margin-bottom:12px">兼容 OpenAI 接口(/chat/completions):可配置 DeepSeek、通义、OpenAI 或本地 ollama 等。API Key 仅保存在本机(混淆存储),不进日志与审计、不上传任何第三方;AI 只接收完成任务所需的最少字段。</div>
+      <div class="career-filter">
+        <input id="aiBaseUrl" placeholder="API 地址(如 https://api.deepseek.com/v1)" value="${esc(ai.base_url || "")}" style="flex:2;min-width:240px"/>
+        <input id="aiModel" placeholder="模型名(如 deepseek-chat)" value="${esc(ai.model || "")}" style="flex:1;min-width:150px"/>
+        <input id="aiKey" type="password" placeholder="${ai.has_api_key ? "已保存(留空沿用)" : "API Key"}" style="flex:1;min-width:150px"/>
+        <input id="aiTemp" type="number" step="0.1" min="0" max="2" value="${ai.temperature ?? 0.3}" style="max-width:80px" title="temperature"/>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <label style="display:flex;gap:7px;align-items:center;font-size:11px;font-weight:700;color:#59647b">
+          <input type="checkbox" id="aiEnabled" ${ai.enabled ? "checked" : ""}/> 启用 AI 增强(简历解析/匹配解释/Agent)
+        </label>
+        <button class="btn btn-primary btn-sm" id="aiSave">保存配置</button>
+        <button class="btn btn-secondary btn-sm" id="aiTest">测试连接</button>
+      </div>
+      <div id="aiTestResult" style="margin-top:10px">${ai.last_test_at ? `<span class="note">上次测试: ${esc(ai.last_test_at)} · ${ai.last_test_ok ? '<span class="system-ok">成功</span>' : '<span class="system-bad">失败</span>'}</span>` : ""}</div>
+    </div>
     <div class="two-col">
       <section class="card panel">
         <div class="panel-head"><h3>系统自检</h3><span class="tag ${sys.ok ? "green" : "red"}">${sys.ok ? "全部通过" : "存在异常"}</span></div>
@@ -998,11 +1192,42 @@ async function renderSettings() {
         <p class="note">删除需要输入 DELETE 二次确认;业务数据与附件目录一并清空(不含程序文件)。</p>
       </aside>
     </div>`;
+  document.getElementById("aiSave").onclick = async () => {
+    try {
+      await api("POST", "/ai/config", {
+        base_url: document.getElementById("aiBaseUrl").value.trim(),
+        model: document.getElementById("aiModel").value.trim(),
+        api_key: document.getElementById("aiKey").value.trim() || null,
+        temperature: Number(document.getElementById("aiTemp").value) || 0.3,
+        enabled: document.getElementById("aiEnabled").checked,
+      });
+      toast("AI 配置已保存");
+      renderPage("settings");
+    } catch (e) { toast(e.message); }
+  };
+  document.getElementById("aiTest").onclick = async () => {
+    const box = document.getElementById("aiTestResult");
+    box.innerHTML = '<span class="note">测试中…</span>';
+    try {
+      const r = await api("POST", "/ai/test", {});
+      box.innerHTML = `<span class="${r.ok ? "system-ok" : "system-bad"}">${r.ok ? "✓ 连接成功" : "✕ 失败: " + esc(r.detail)}</span>`;
+    } catch (e) { box.innerHTML = `<span class="system-bad">✕ ${esc(e.message)}</span>`; }
+  };
   document.getElementById("wipeBtn").onclick = async () => {
-    const c = prompt("此操作不可恢复。输入 DELETE 确认删除全部本地数据:");
-    if (c !== "DELETE") { toast("已取消"); return; }
-    try { const r = await api("POST", "/data/delete-all", { confirm: c }); toast(r.message || "已删除"); setTimeout(() => location.reload(), 1200); }
-    catch (e) { toast(e.message); }
+    openModal(`
+      <div class="modal-head"><h3>删除全部本地数据</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+      <p class="note">此操作不可恢复:画像、简历、岗位、投递、审计等业务数据与附件将一并清空(不含程序文件)。请输入 DELETE 确认。</p>
+      <div class="field"><input id="wipeInput" placeholder="输入 DELETE"/></div>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+        <button class="btn btn-danger" id="wipeGo">执行删除</button>
+      </div>`);
+    document.getElementById("wipeGo").onclick = async () => {
+      const c = document.getElementById("wipeInput").value.trim();
+      if (c !== "DELETE") { toast("请输入 DELETE"); return; }
+      try { const r = await api("POST", "/data/delete-all", { confirm: c }); closeModal(); toast(r.message || "已删除"); setTimeout(() => location.reload(), 1200); }
+      catch (e) { toast(e.message); }
+    };
   };
 }
 

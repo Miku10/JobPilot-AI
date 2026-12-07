@@ -34,6 +34,7 @@ from .services import (
     resume_workshop_service,
     source_registry,
 )
+from .services import ai_config_service
 from .worker import runner
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -70,6 +71,17 @@ async def lifespan(app: FastAPI):
 
     demo_user = seed_demo_user()
     app.state.demo_user_id = demo_user
+    # 清理历史演示数据:删除 demo_seed 来源及其岗位(PRD:演示数据不作为真实机会展示)
+    _conn = database.get_conn()
+    _demo = _conn.execute("SELECT id FROM sources WHERE code='demo_seed'").fetchone()
+    if _demo:
+        _conn.execute("DELETE FROM saved_jobs WHERE job_id IN (SELECT id FROM jobs WHERE source_id=?)", (_demo["id"],))
+        _conn.execute("DELETE FROM job_matches WHERE job_id IN (SELECT id FROM jobs WHERE source_id=?)", (_demo["id"],))
+        _conn.execute("DELETE FROM market_observations WHERE source_id=?", (_demo["id"],))
+        _conn.execute("DELETE FROM jobs WHERE source_id=?", (_demo["id"],))
+        _conn.execute("DELETE FROM sources WHERE id=?", (_demo["id"],))
+        _conn.commit()
+        log.info("已清理历史演示数据(demo_seed 来源)")
     _worker = runner.Worker()
     await _worker.start()
     yield
@@ -798,3 +810,25 @@ def api_draft_list(request: Request):
         d["claims"] = claims
         out.append(d)
     return out
+
+
+# ---- AI 模型配置(界面可配;Key 本地混淆存储,永不回显/入日志) ----
+@app.get("/api/v1/ai/config")
+def api_ai_config(request: Request):
+    return ai_config_service.get_config()
+
+
+@app.post("/api/v1/ai/config")
+async def api_ai_config_save(request: Request, payload: dict):
+    try:
+        return ai_config_service.save_config(user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.post("/api/v1/ai/test")
+async def api_ai_test(request: Request):
+    try:
+        return await ai_config_service.test_connection(user_id_from_request(request))
+    except ValueError as e:
+        raise _http(e)

@@ -370,6 +370,9 @@ def init_db() -> None:
     from .schema_v13 import init_v13
 
     init_v13(conn)
+    from ..services.ai_config_service import init_ai_config_table
+
+    init_ai_config_table(conn)
     conn.commit()
 
 
