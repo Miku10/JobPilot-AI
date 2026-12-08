@@ -47,6 +47,28 @@ SQLITE_BUSY_TIMEOUT_MS = 5000
 # 演示数据标识(PRD 8.3/验收 4.1:演示数据必须标记 DEMO)
 DEMO_SOURCE_LABEL = "demo_seed"
 
+# 书签采集令牌:防止任意网页向本地服务写入数据(仅本机可读,不上传)
+CAPTURE_TOKEN_PATH = DATA_DIR / "capture_token"
+# 单次采集的正文上限(字符):只取当前页可见文本,不做整站抓取
+CAPTURE_MAX_CHARS = 20000
+
+
+def get_or_create_capture_token() -> str:
+    """生成/读取本机采集令牌(首次启动自动生成,权限受限)。"""
+    ensure_dirs()
+    if CAPTURE_TOKEN_PATH.exists():
+        token = CAPTURE_TOKEN_PATH.read_text(encoding="utf-8").strip()
+        if token:
+            return token
+    import secrets
+    token = secrets.token_urlsafe(24)
+    CAPTURE_TOKEN_PATH.write_text(token, encoding="utf-8")
+    try:
+        os.chmod(CAPTURE_TOKEN_PATH, 0o600)
+    except OSError:
+        pass
+    return token
+
 
 def ensure_dirs() -> None:
     """启动自检前确保目录存在。"""

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -34,7 +35,7 @@ from .services import (
     resume_workshop_service,
     source_registry,
 )
-from .services import ai_config_service, resume_import_service
+from .services import ai_config_service, capture_service, resume_import_service
 from .worker import runner
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -711,6 +712,104 @@ async def api_delete_all(request: Request, payload: dict):
 # ================= V1.3 增量 API(docs07 第三节) =================
 
 # ---- 市场洞察 ----
+# ---- 浏览器书签采集(用户本人点击书签,把当前页可见正文交给本机) ----
+_CAPTURE_CORS = {
+    "Access-Control-Allow-Origin": "*",          # 不携带凭证,允许任意 https 页面调用
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Max-Age": "600",
+}
+
+
+@app.options("/api/v1/capture")
+async def api_capture_options():
+    return JSONResponse(status_code=204, content=None, headers=_CAPTURE_CORS)
+
+
+@app.post("/api/v1/capture")
+async def api_capture(request: Request):
+    """书签采集入口。
+
+    - 请求体为 text/plain 承载的 JSON(避免浏览器预检);
+    - 必须携带本机令牌;不接收 Cookie/凭证类字段;
+    - 只处理用户当前查看的单页文本,不做批量抓取。
+    """
+    uid = user_id_from_request(request)
+    raw = await request.body()
+    if len(raw) > 400_000:
+        return JSONResponse(status_code=413,
+                            content={"error_code": "PAYLOAD_TOO_LARGE",
+                                     "message": "采集内容过大,仅支持单个页面正文"},
+                            headers=_CAPTURE_CORS)
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+    except json.JSONDecodeError:
+        return JSONResponse(status_code=400,
+                            content={"error_code": "BAD_PAYLOAD", "message": "请求体不是合法 JSON"},
+                            headers=_CAPTURE_CORS)
+
+    # 只接受约定字段,多余字段(例如有人塞 cookie)直接丢弃
+    allowed = {
+        "token": payload.get("token"),
+        "page_url": payload.get("page_url"),
+        "page_title": payload.get("page_title"),
+        "text": payload.get("text"),
+        "attested": payload.get("attested"),
+    }
+    if not secrets.compare_digest(str(allowed.get("token") or ""),
+                                  config.get_or_create_capture_token()):
+        audit.log_action(uid, "job.capture.rejected", "capture", None,
+                         detail="invalid token", actor="external-page")
+        return JSONResponse(status_code=401,
+                            content={"error_code": "INVALID_TOKEN",
+                                     "message": "采集令牌无效:请在 JobPilot 数据连接页重新生成书签"},
+                            headers=_CAPTURE_CORS)
+    try:
+        result = capture_service.capture_job(uid, allowed)
+    except ValueError as e:
+        msg = str(e)
+        code = "POLICY_BLOCKED" if "POLICY_BLOCKED" in msg else "CAPTURE_FAILED"
+        return JSONResponse(status_code=400,
+                            content={"error_code": code, "message": msg.replace("POLICY_BLOCKED: ", "")},
+                            headers=_CAPTURE_CORS)
+    return JSONResponse(content=result, headers=_CAPTURE_CORS)
+
+
+@app.get("/api/v1/capture/info")
+def api_capture_info():
+    """书签安装信息:令牌、书签代码、支持站点与合规说明。"""
+    token = config.get_or_create_capture_token()
+    js = capture_service.bookmarklet_js(config.PORT, token)
+    return {
+        "app_origin": f"http://127.0.0.1:{config.PORT}",
+        "token": token,
+        "bookmarklet": js,
+        "bookmarklet_length": len(js),
+        "platforms": [
+            {"name": "智联招聘", "hosts": "zhaopin.com / lagou.com / liepin.com",
+             "authorization": "平台许可待确认"},
+            {"name": "BOSS直聘", "hosts": "zhipin.com", "authorization": "平台许可待确认"},
+            {"name": "鱼泡直聘", "hosts": "yupao.com", "authorization": "平台许可待确认"},
+            {"name": "中国公共招聘网", "hosts": "job.mohrss.gov.cn",
+             "authorization": "官方公开信息,可同步"},
+            {"name": "其他招聘页面", "hosts": "任意 http(s) 页面",
+             "authorization": "记为用户浏览器采集"},
+        ],
+        "policy": {
+            "cookie": "不读取、不上传、不保存 Cookie/LocalStorage/SessionStorage/请求头;"
+                      "书签向 127.0.0.1 发请求时浏览器不会附带平台会话",
+            "scope": "仅采集用户当前正在查看的单个页面可见文字;不做批量抓取、不遍历接口、不绕过验证码与风控",
+            "trigger": "由用户本人点击书签并确认后才发送",
+            "usage": "仅用于个人求职辅助,不再分发",
+        },
+    }
+
+
+@app.get("/api/v1/capture/history")
+def api_capture_history(request: Request, limit: int = Query(20, le=50)):
+    return capture_service.capture_history(user_id_from_request(request), limit)
+
+
 @app.get("/api/v1/market/overview")
 def api_market_overview(request: Request, persona: str = "white_collar", region: str = "",
                         window_days: int = Query(30, ge=7, le=365)):

@@ -158,6 +158,8 @@ def init_db() -> None:
             source_record_id TEXT,
             source_url TEXT,
             source_method TEXT NOT NULL CHECK (source_method IN ('official_api','manual_import','approved_local_assist','demo_seed')),
+            capture_channel TEXT CHECK (capture_channel IN ('paste','field_form','bookmarklet')),
+            capture_host TEXT,
             title TEXT NOT NULL,
             company_name TEXT NOT NULL DEFAULT '',
             career_track TEXT NOT NULL DEFAULT 'unknown' CHECK (career_track IN ('white_collar','blue_collar','unknown')),
@@ -373,7 +375,25 @@ def init_db() -> None:
     from ..services.ai_config_service import init_ai_config_table
 
     init_ai_config_table(conn)
+    migrate_capture_columns(conn)
     conn.commit()
+
+
+def migrate_capture_columns(conn) -> None:
+    """为已存在的 jobs 表补充采集渠道列(ADD COLUMN 安全、幂等,不重建表)。
+
+    capture_channel: paste=粘贴文本 / field_form=手动填写 / bookmarklet=浏览器书签采集
+    capture_host:    采集来源站点主机名(如 www.zhipin.com)
+    """
+    existing = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+    if "capture_channel" not in existing:
+        conn.execute("ALTER TABLE jobs ADD COLUMN capture_channel TEXT"
+                     " CHECK (capture_channel IN ('paste','field_form','bookmarklet'))")
+    if "capture_host" not in existing:
+        conn.execute("ALTER TABLE jobs ADD COLUMN capture_host TEXT")
+    # 历史数据回填:仅手动导入行标记为粘贴渠道;官方同步行保持 NULL(不是用户采集)
+    conn.execute("UPDATE jobs SET capture_channel='paste'"
+                 " WHERE capture_channel IS NULL AND source_method='manual_import'")
 
 
 def self_check() -> dict:

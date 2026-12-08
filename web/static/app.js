@@ -475,7 +475,7 @@ async function renderJobs() {
     box.innerHTML = jobs.map((j) => `
       <article class="job-row" onclick="openJobDetail('${j.id}')" style="cursor:pointer">
         <div class="job-main">
-          <div class="job-title-line"><strong>${esc(j.title)}</strong><span class="source-tag">${esc(j.source_name)}</span>${j.saved ? '<span class="tag teal">已收藏</span>' : ""}${j.career_track === "blue_collar" ? '<span class="tag yellow">技能岗位</span>' : ""}</div>
+          <div class="job-title-line"><strong>${esc(j.title)}</strong><span class="source-tag">${esc(captureLabel(j))}</span>${j.saved ? '<span class="tag teal">已收藏</span>' : ""}${j.career_track === "blue_collar" ? '<span class="tag yellow">技能岗位</span>' : ""}</div>
           <div class="company-line">${esc(j.company_name || "用工方未填写")} · ${esc(j.location.city || "地点未填写")}</div>
           <div class="job-meta"><span>◷ ${fmtTime(j.first_seen_at)}</span><span>${esc(j.category_name || (j.career_track === "blue_collar" ? "技能型" : "专业型"))}</span></div>
         </div>
@@ -547,7 +547,7 @@ window.openJobDetail = async function (jobId) {
       ${j.blue_collar_terms.required_certificates ? "证书要求: " + esc(j.blue_collar_terms.required_certificates.join(", ")) : ""}
     </div></div>` : ""}
     <div class="code-box" style="margin-bottom:var(--s3)"><strong style="color:var(--content)">岗位描述(来源原文)</strong><div style="margin-top:6px">${esc(j.description_text)}</div></div>
-    <div class="list-row"><span class="note">来源</span><span>${esc(srcInfo ? srcInfo.name : "未知")} · ${j.source_method === "manual_import" ? "用户导入" : j.source_method === "official_api" ? "官方公开数据" : esc(j.source_method)} · 首次发现 ${fmtTime(j.first_seen_at)} · 最后核验 ${fmtTime(j.last_verified_at)}</span></div>
+    <div class="list-row"><span class="note">来源</span><span>${esc(srcInfo ? srcInfo.name : "未知")} · ${esc(captureLabel(j))} · 首次发现 ${fmtTime(j.first_seen_at)} · 最后核验 ${fmtTime(j.last_verified_at)}</span></div>
     ${j.source_url ? `<div class="list-row"><span class="note">原始链接</span><a class="text-link" href="${esc(j.source_url)}" target="_blank" rel="noopener noreferrer">打开来源 ↗</a></div>` : ""}
     <div id="matchBox" style="margin-top:var(--s3)">${matchHtml}</div>
     ${j.versions && j.versions.length ? `<div class="list-row"><span class="note">变更历史</span><span>${j.versions.map((v) => `v${v.version_no}: ${esc(v.change_summary || "")}`).join("<br/>")}</span></div>` : ""}
@@ -1056,6 +1056,13 @@ async function renderSources() {
         </div>
       </div>
     </div>
+    <div class="card panel" id="captureCard" style="margin-top:var(--s4)">
+      <div class="panel-head">
+        <h3>浏览器书签采集</h3>
+        <span class="tag blue">用户本人触发 · 不接触 Cookie</span>
+      </div>
+      <div id="captureCardBody"><div class="empty-state">加载中…</div></div>
+    </div>
     <div class="card panel" style="margin-top:16px">
       <div class="panel-head"><h3>我的连接(${conns.length})</h3></div>
       ${conns.length ? conns.map((c) => `
@@ -1095,6 +1102,78 @@ async function renderSources() {
     }
   };
   bindBrowserPanel();
+  loadCaptureCard();
+}
+
+/** 书签采集卡片:可拖拽书签、令牌、支持站点、使用说明与采集记录 */
+async function loadCaptureCard() {
+  const box = document.getElementById("captureCardBody");
+  if (!box) return;
+  try {
+    const [info, history] = await Promise.all([
+      api("GET", "/capture/info"),
+      api("GET", "/capture/history?limit=8").catch(() => []),
+    ]);
+    box.innerHTML = `
+      <div class="row-actions" style="align-items:flex-start;gap:var(--s4)">
+        <div style="flex:1;min-width:240px">
+          <div class="micro" style="margin-bottom:6px">① 把下面这个链接**拖到浏览器书签栏**(或新建书签后粘贴网址)</div>
+          <a id="captureBookmark" href="${esc(info.bookmarklet)}"
+             style="display:inline-flex;align-items:center;gap:8px;min-height:34px;padding:0 14px;
+                    border-radius:10px;background:var(--accent);color:#fff;font-weight:750;font-size:12.5px;
+                    text-decoration:none;box-shadow:var(--shadow-1)">✦ JobPilot 采集此页</a>
+          <div class="micro" style="margin-top:8px">书签代码 ${info.bookmarklet_length} 字符 ·
+            <button class="text-link" id="copyBookmark">复制书签代码</button></div>
+        </div>
+        <div style="flex:1;min-width:240px">
+          <div class="micro" style="margin-bottom:6px">② 使用方式</div>
+          <ol class="note" style="margin:0;padding-left:18px;line-height:1.9">
+            <li>在你自己已登录的浏览器里打开岗位详情页</li>
+            <li>点击书签「JobPilot 采集此页」并确认</li>
+            <li>岗位自动进入本机岗位库并触发匹配</li>
+          </ol>
+          <div class="micro" style="margin:10px 0 6px">③ 本机令牌(书签内置,请勿外传)</div>
+          <div class="code-box" style="max-height:none;padding:8px 10px;font-size:11px;word-break:break-all">${esc(info.token)}</div>
+        </div>
+      </div>
+
+      <div class="block-title">支持站点与授权状态</div>
+      <div class="point-list">
+        ${info.platforms.map((p) => `
+          <div class="point"><span class="mark">·</span>
+            <span><b>${esc(p.name)}</b> ${esc(p.hosts)}
+              <span class="tag ${p.authorization === "官方公开信息,可同步" ? "green" : "yellow"}" style="margin-left:6px">${esc(p.authorization)}</span></span>
+          </div>`).join("")}
+      </div>
+
+      <div class="block-title">边界与承诺</div>
+      <div class="point-list">
+        <div class="point"><span class="mark">✓</span><span><b>凭证</b> ${esc(info.policy.cookie)}</span></div>
+        <div class="point"><span class="mark">✓</span><span><b>范围</b> ${esc(info.policy.scope)}</span></div>
+        <div class="point"><span class="mark">✓</span><span><b>触发</b> ${esc(info.policy.trigger)}</span></div>
+        <div class="point"><span class="mark">✓</span><span><b>用途</b> ${esc(info.policy.usage)}</span></div>
+      </div>
+
+      <div class="block-title">最近采集(${history.length})</div>
+      ${history.length ? `<div class="point-list">${history.map((h) => `
+        <div class="point"><span class="mark">↧</span>
+          <span><b>${esc(h.title)}</b> · ${esc(h.company_name || "—")} · ${esc(h.source_name)}
+            <div class="micro" style="margin-top:2px">${esc(h.capture_host || "")} · ${fmtTime(h.last_seen_at)} ·
+              <a class="text-link" href="${esc(h.source_url || "#")}" target="_blank" rel="noopener noreferrer">原页面</a>
+              <button class="text-link" onclick="openJobDetail('${h.id}')">查看岗位</button></div>
+          </span></div>`).join("")}</div>`
+        : '<div class="empty-state" style="padding:18px 12px">还没有采集记录。在招聘页面点一次书签即可。</div>'}`;
+
+    const copy = document.getElementById("copyBookmark");
+    if (copy) copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(info.bookmarklet);
+        toast("书签代码已复制,可粘贴到新书签的网址栏");
+      } catch { toast("复制失败,请手动选中令牌旁的代码"); }
+    };
+  } catch (e) {
+    box.innerHTML = `<div class="empty-state">采集信息加载失败:${esc(e.message)}</div>`;
+  }
 }
 
 // ---- 本地浏览器模块交互(面板内联;无原生弹窗) ----
@@ -1810,6 +1889,18 @@ window.msHarvest = function (id) {
     } catch (e) { toast(e.message); }
   };
 };
+
+/** 采集渠道的人话标签(不把内部枚举暴露给用户) */
+function captureLabel(j) {
+  if (j.capture_channel === "bookmarklet") {
+    return j.capture_host ? `${j.capture_host} · 浏览器采集` : "浏览器采集 · 平台许可待确认";
+  }
+  if (j.capture_channel === "paste") return "用户粘贴导入";
+  if (j.capture_channel === "field_form") return "用户手动填写";
+  if (j.source_method === "official_api") return "官方公开数据同步";
+  if (j.source_method === "manual_import") return "用户主动导入";
+  return j.source_method || "未知来源";
+}
 
 // ---------- 业务枚举的中文标签(不把内部枚举值暴露给用户) ----------
 const TOOL_LABELS = {

@@ -182,14 +182,18 @@ def import_manual_job(user_id: str, profile_id: str, payload: dict) -> dict:
     job_id = sanitizer.new_id()
     loc = {"city": city, "worksite_text": payload.get("worksite_text")}
     blue = payload.get("blue_collar_terms") or parsed.get("blue_collar_terms")
+    # 采集渠道:粘贴文本 / 手动填表(书签采集走 capture_service,渠道为 bookmarklet)
+    channel = "paste" if (payload.get("input_text") or "").strip() else "field_form"
     conn.execute(
-        "INSERT INTO jobs (id, user_id, source_id, source_record_id, source_url, source_method, title, company_name,"
+        "INSERT INTO jobs (id, user_id, source_id, source_record_id, source_url, source_method,"
+        " capture_channel, title, company_name,"
         " career_track, location_json, salary_json, requirements_json, blue_collar_terms_json, description_text,"
         " published_at, first_seen_at, last_seen_at, last_verified_at, source_confidence, content_hash, dedupe_key,"
         " is_demo, status, created_at, updated_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             job_id, user_id, source_id, payload.get("source_record_id"), source_url, "manual_import",
+            channel,
             title, company, career_track,
             json.dumps(loc, ensure_ascii=False), json.dumps(salary, ensure_ascii=False),
             json.dumps(payload.get("requirements") or {}, ensure_ascii=False),
@@ -198,7 +202,8 @@ def import_manual_job(user_id: str, profile_id: str, payload: dict) -> dict:
             1.0, sanitizer.content_hash_text(text or title), dkey, 0, "active", now, now,
         ),
     )
-    return {"job_id": job_id, "status": "normalizing", "source_method": "manual_import", "next_step": "match"}
+    return {"job_id": job_id, "status": "normalizing", "source_method": "manual_import",
+            "capture_channel": channel, "next_step": "match"}
 
 
 def _parse_job_text(text: str) -> dict:
