@@ -19,7 +19,7 @@ MIN_SOURCES_FOR_TREND = 2     # 单一来源 -> observation
 
 
 def sync_observations_from_jobs(user_id: str | None = None) -> dict:
-    """把岗位库(演示数据+手动导入)同步为市场观察记录。幂等:按 job_id 已存在跳过。"""
+    """把岗位库(公开来源 + 用户导入)同步为市场观察记录。幂等:按 job_id 已存在跳过。"""
     conn = database.get_conn()
     now = database.utcnow()
     rows = conn.execute(
@@ -128,11 +128,11 @@ def market_overview(user_id: str, persona: str = "white_collar", region: str | N
             "note": "不同计薪周期未做换算合并",
         },
         "signal_level": "observation" if insufficient else "trend_candidate",
-        "limitations": [
-            "样本来自本地岗位库(演示数据+用户导入),不代表市场全量",
-            "演示数据来源单一,仅用于界面演示统计口径" if any(k == "demo" for k in source_dist) else "",
+        "limitations": [x for x in [
+            "样本来自本地岗位库(公开来源 + 用户导入),不代表市场全量",
+            "当前可用来源较少,统计口径以本地可见数据为准" if unique_sources <= 2 else "",
             "样本不足时不提供强趋势结论" if insufficient else "",
-        ],
+        ] if x],
         "data_cutoff": end,
     }
 

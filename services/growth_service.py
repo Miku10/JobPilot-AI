@@ -70,8 +70,8 @@ def create_plan_from_gap(user_id: str, payload: dict) -> dict:
         milestones.append({
             "title": f"补齐能力: {skill_name}",
             "rationale": f"目标岗位「{gap['target_role_name']}」要求 {skill_name};{note}。依据: {g.get('mapping_basis', '')}",
-            "deliverable": f"{skill_name} 实践作品/操作记录/证书材料(待用户确认具体产出)",
-            "acceptance_criteria": "待补充:请明确可检查的验收标准",
+            "deliverable": f"{skill_name} 的实践作品 / 操作记录 / 证书材料(待你确认具体产出)",
+            "acceptance_criteria": "待补充(请写明可检查的验收标准)",
             "estimated_effort": "待补充",
         })
     plan = {

@@ -1,4 +1,4 @@
-﻿:root{
+:root{
   --ink:#17213a;--muted:#78839a;--line:#e9edf4;--paper:#fff;--canvas:#f6f7fb;
   --blue:#526cf5;--blue2:#7588ff;--violet:#8f6cf6;--teal:#23b79c;--orange:#f2a65a;
   --navy:#18223b;--shadow:0 18px 50px rgba(36,48,87,.10);--radius:20px;
@@ -109,3 +109,40 @@ input[type=range]{accent-color:#526cf5}
 /* 空状态 */
 .empty-state{padding:36px 20px;text-align:center;color:#9aa3b4;font-size:12px;line-height:1.8}
 
+
+/* ============================================================================
+   对比度与字号修正(实测 WCAG,2026-12-08)
+   原值 → 新值(白底对比度):
+     .section-head p  #7a859a 3.72:1 → #55607A 6.29:1
+     .feature-card p  #838da1 3.34:1 → #55607A 6.29:1
+     .persona p       #77839a 3.82:1 → #55607A 6.29:1
+     .source-word em  #a5adbd 2.26:1 → #6B7590 4.59:1
+     .hero-lead       #69748d 4.68:1 → #55607A 6.29:1
+   小字下限:9px/10px → 10.5px/11px(桌面最小 10px)
+   ========================================================================== */
+.hero-lead{color:#55607A}
+.section-head p{color:#55607A;font-size:14px}
+.feature-card p{color:#55607A}
+.persona p{color:#55607A}
+.persona-tags span{font-size:11px;color:#55607A}
+.source-word{color:#445068}
+.source-word em{color:#6B7590;font-size:10.5px;letter-spacing:0}
+.source-inner>span{color:#6B7590;font-size:11px}
+.step p{color:#55607A;font-size:11.5px}
+.trust-card p{color:#C3CBE0;font-size:11.5px}
+.footer-inner{font-size:11px;color:#B7C0D4}
+.preview-nav{font-size:10.5px;color:#6B7590}
+.preview-job small,.preview-agent small span,.preview-greet small{color:#6B7590}
+.preview-stat small,.preview-label{font-size:10px;color:#6B7590}
+.hero-note{color:#6B7590;font-size:12px}
+.eyebrow{font-size:11.5px;letter-spacing:.12em}
+.cta-band p{color:#EEF1FE;font-size:12.5px}
+.float-card p{font-size:11px;color:#55607A}
+.brand small{color:#6B7590;font-size:9.5px}
+
+/* 可点击元素的键盘焦点与按压反馈 */
+.site-nav a:focus-visible,.btn:focus-visible,.source-word:focus-visible{outline:2px solid #4557D8;outline-offset:3px;border-radius:6px}
+.btn:hover{transform:translateY(-1px)}
+.btn:active{transform:none}
+.feature-card,.persona{transition:transform 160ms cubic-bezier(.2,.7,.3,1),box-shadow 160ms cubic-bezier(.2,.7,.3,1)}
+@media (prefers-reduced-motion:reduce){*{animation-duration:1ms!important;transition-duration:1ms!important}.btn:hover,.feature-card:hover{transform:none}}

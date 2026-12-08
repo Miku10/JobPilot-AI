@@ -192,6 +192,50 @@ def _finish_parse(version_id: str, parsed_json: str, status: str, confidence: fl
         )
 
 
+def latest_parsed(user_id: str) -> dict | None:
+    """取该用户最近一份已解析简历的结构化结果(供画像/技能/事实自动填充)。"""
+    conn = database.get_conn()
+    row = conn.execute(
+        "SELECT rv.id AS version_id, rv.parsed_json, rv.parse_status, rv.confidence_summary,"
+        " r.name AS resume_name, r.profile_type, r.id AS resume_id"
+        " FROM resumes r JOIN resume_versions rv ON rv.id=r.current_version_id"
+        " WHERE r.user_id=? AND rv.parsed_json IS NOT NULL AND rv.parsed_json <> '{}'"
+        " ORDER BY rv.created_at DESC LIMIT 1",
+        (user_id,),
+    ).fetchone()
+    if not row:
+        return None
+    parsed = json.loads(row["parsed_json"] or "{}")
+    return {
+        "version_id": row["version_id"],
+        "resume_id": row["resume_id"],
+        "resume_name": row["resume_name"],
+        "resume_profile_type": row["profile_type"],
+        "parse_status": row["parse_status"],
+        "confidence_summary": row["confidence_summary"],
+        "fields": parsed.get("fields", {}),
+        "needs_review_keys": parsed.get("needs_review_keys", []),
+    }
+
+
+def field_values(latest: dict | None) -> dict:
+    """把解析字段摊平成 {key: value},供画像/技能/事实使用。"""
+    if not latest:
+        return {}
+    out = {}
+    for k, v in (latest.get("fields") or {}).items():
+        if isinstance(v, dict) and v.get("value") not in (None, "", [], {}):
+            out[k] = v["value"]
+    return out
+
+
+def field_meta(latest: dict | None, key: str) -> dict:
+    """字段元信息(置信度/证据/是否待确认),用于界面标注来源。"""
+    if not latest:
+        return {}
+    return (latest.get("fields") or {}).get(key) or {}
+
+
 def confirm_field(version_id: str, field_key: str, value) -> dict:
     """用户纠错:更新字段并标记 confirmed(PRD 5.2 验收)。"""
     conn = database.get_conn()

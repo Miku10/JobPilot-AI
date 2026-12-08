@@ -34,7 +34,7 @@ from .services import (
     resume_workshop_service,
     source_registry,
 )
-from .services import ai_config_service
+from .services import ai_config_service, resume_import_service
 from .worker import runner
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -158,6 +158,36 @@ def api_me(request: Request):
 @app.get("/api/v1/career-profiles")
 def api_profiles(request: Request):
     return profile_service.list_profiles(user_id_from_request(request))
+
+
+@app.get("/api/v1/career-profiles/draft")
+def api_profile_draft(request: Request):
+    """画像草稿:内容取自最近一次简历解析,用户只需确认/修改,不必重填。"""
+    return profile_service.draft_from_resume(user_id_from_request(request))
+
+
+@app.get("/api/v1/resume/suggestions")
+def api_resume_suggestions(request: Request):
+    """自动填充建议(技能、证书、城市、薪资、学历)。"""
+    return resume_import_service.resume_suggestions(user_id_from_request(request))
+
+
+@app.post("/api/v1/career/skills/import-from-resume")
+async def api_import_skills_from_resume(request: Request, payload: dict = None):
+    try:
+        return resume_import_service.import_skills_from_resume(
+            user_id_from_request(request), (payload or {}).get("resume_version_id"))
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.post("/api/v1/resume/facts/import-from-resume")
+async def api_import_facts_from_resume(request: Request, payload: dict = None):
+    try:
+        return resume_import_service.import_facts_from_resume(
+            user_id_from_request(request), (payload or {}).get("resume_version_id"))
+    except ValueError as e:
+        raise _http(e)
 
 
 @app.post("/api/v1/career-profiles")
@@ -560,16 +590,25 @@ async def api_events(request: Request):
         try:
             yield "retry: 3000\n\n"
             while True:
+                # 关键:浏览器同源最多 6 条连接。页面刷新/导航后必须及时退出,
+                # 否则僵尸 SSE 会占满连接池,导致后续导航与请求排队("画面中断")。
+                if await request.is_disconnected():
+                    break
                 try:
-                    event = await asyncio.wait_for(q.get(), timeout=15)
+                    event = await asyncio.wait_for(q.get(), timeout=5)
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
+        except asyncio.CancelledError:
+            raise
         finally:
             _sse_queues[uid].discard(q)
+            if not _sse_queues[uid]:
+                _sse_queues.pop(uid, None)
 
     return StreamingResponse(gen(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                                      "Connection": "close"})
 
 
 @app.get("/api/v1/system/status")
@@ -619,19 +658,54 @@ def api_export_me(request: Request):
 
 @app.post("/api/v1/data/delete-all")
 async def api_delete_all(request: Request, payload: dict):
-    """L3 高风险动作:删除全部本地数据(二次确认,Payload confirm=DELETE)。"""
+    """L3 高风险动作:删除全部业务数据(二次确认,confirm=DELETE)。
+
+    保留:数据源目录(sources)、技能词典(skill_taxonomy)、AI 配置(ai_config)。
+    同时清空附件目录(简历/证书/导出文件),避免数据库与文件不一致。
+    """
     uid = user_id_from_request(request)
     if payload.get("confirm") != "DELETE":
         raise _err(400, "APPROVAL_REQUIRED", "删除需要 confirm=DELETE 二次确认")
     conn = database.get_conn()
+    # 先子表后父表,避免外键残留
+    business_tables = (
+        # V1.3 简历工坊
+        "resume_draft_claims", "resume_fact_links", "resume_draft_versions", "resume_facts",
+        # V1.3 成长与竞争力
+        "growth_milestones", "growth_plans", "career_gap_analyses",
+        "skill_evidence", "candidate_skills", "learning_resources",
+        # V1.3 市场
+        "role_skill_demand", "market_observations",
+        # V1.2 业务
+        "job_matches", "saved_jobs", "job_versions", "agent_tasks", "approvals",
+        "task_events", "background_tasks", "monitor_tasks", "notifications",
+        "applications", "resume_versions", "resumes", "career_profiles",
+        "source_connections", "consents", "audit_logs", "jobs", "users",
+    )
+    deleted = {}
     with database.tx(immediate=True) as tx:
-        for table in ("job_matches", "saved_jobs", "job_versions", "agent_tasks", "approvals",
-                      "task_events", "background_tasks", "monitor_tasks", "notifications",
-                      "applications", "resume_versions", "resumes", "career_profiles",
-                      "source_connections", "consents", "audit_logs", "jobs", "users"):
-            tx.execute(f"DELETE FROM {table}")
-    audit.log_action(uid, "data.delete_all", "user", uid, actor="user", result="deleted")
-    return {"message": "本地业务数据已删除(数据库与附件目录已清空);刷新页面后重新初始化"}
+        for table in business_tables:
+            cur = tx.execute(f"DELETE FROM {table}")
+            deleted[table] = cur.rowcount
+    # 附件目录清空(保留目录结构)
+    files_removed = 0
+    for sub in (config.FILES_RESUMES, config.FILES_CERTIFICATES, config.FILES_EXPORTS):
+        if sub.exists():
+            for p in sub.rglob("*"):
+                if p.is_file():
+                    try:
+                        p.unlink()
+                        files_removed += 1
+                    except OSError:
+                        pass
+            for d in sorted((x for x in sub.rglob("*") if x.is_dir()), key=lambda x: -len(str(x))):
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
+    audit.log_action(None, "data.delete_all", "user", None, actor="user", result="deleted")
+    return {"message": "本地业务数据与附件已清空(数据源目录、技能词典、AI 配置保留)",
+            "deleted": deleted, "files_removed": files_removed}
 
 
 # ================= V1.3 增量 API(docs07 第三节) =================

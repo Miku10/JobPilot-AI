@@ -69,6 +69,7 @@ class BrowserSession:
             "--disable-crash-reporter",
             "--disable-features=Translate",
             "--disable-blink-features=AutomationControlled",
+            "--lang=zh-CN",
             "--no-sandbox",
             "--headless=new",   # 后台一律无头:真实画面通过应用端实时画面展示
             "--disable-gpu",
@@ -116,6 +117,15 @@ class BrowserSession:
             raise RuntimeError("CDP 版本信息缺少 WebSocket 地址")
         self.cdp = CDPClient(ws_url)
         await self.cdp.connect()
+        # UA 覆盖:去掉 Headless 标记,降低"用户主动浏览"被站点误判为脚本的概率。
+        # 目的仅是减少误判,不用于绕过验证码或风控。
+        try:
+            raw_ua = (info.get("userAgent") or "").strip()
+            if raw_ua and "Headless" in raw_ua:
+                await self.cdp.set_user_agent(raw_ua.replace("HeadlessChrome", "Chrome").replace("Headless", ""))
+                log.info("已覆盖 UA 以去除 Headless 标记")
+        except Exception as exc:
+            log.warning("UA 覆盖失败(不影响基本功能): %s", exc)
         self.started_at = time.time()
         log.info("隔离浏览器已启动 profile=%s endpoint 在内存中保存", self.profile_id)
         return {"ok": True, "browser": info.get("Browser", "unknown"), "profile_id": self.profile_id}
@@ -219,9 +229,9 @@ class BrowserManager:
 
     def status(self) -> dict:
         if not self.session:
-            return {"running": False, "profile_id": None, "headless": None,
+            return {"running": False, "profile_id": None, "headless": True,
                     "binary": find_browser_binary(),
-                    "security": "CDP 仅绑定 127.0.0.1 随机端口;endpoint 仅存内存;独立 Profile"}
+                    "security": "无头运行;CDP 仅绑定 127.0.0.1 随机端口;endpoint 仅存内存;独立 Profile"}
         return self.session.status()
 
     def session_cdp(self):

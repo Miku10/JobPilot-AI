@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from ..db import database
 from ..security import sanitizer
@@ -97,3 +98,83 @@ def delete_profile(profile_id: str, user_id: str) -> dict:
         if cur.rowcount == 0:
             raise ValueError("画像不存在")
     return {"deleted": profile_id}
+
+
+# 蓝领工种/证书线索(用于自动判定职业类型)
+_BLUE_HINTS = ("电工", "焊工", "木工", "瓦工", "叉车", "起重", "维修", "搬运", "司机",
+               "普工", "学徒", "保安", "保洁", "安装", "工地", "车间")
+
+
+def draft_from_resume(user_id: str) -> dict:
+    """从最近一次简历解析结果生成画像草稿。
+
+    产品原则:已能自动获得的内容不让用户重填,用户只做确认与修改。
+    草稿不落库;低置信度字段带 needs_review 标记,界面据此提示。
+    """
+    from . import job_service, resume_service
+
+    latest = resume_service.latest_parsed(user_id)
+    if not latest:
+        return {"available": False, "reason": "还没有已解析的简历;上传简历后画像会自动带出内容。"}
+
+    vals = resume_service.field_values(latest)
+    parsed_skills = [s for s in (vals.get("skills") or []) if isinstance(s, str)]
+    certs = [c for c in (vals.get("certificates") or []) if isinstance(c, str)]
+    skills = list(dict.fromkeys(parsed_skills + certs))
+
+    blob = " ".join(skills + [str(x) for x in (vals.get("experience") or [])]
+                    + [str(vals.get("expected_salary") or "")])
+    is_blue = latest.get("resume_profile_type") == "blue_collar" or any(h in blob for h in _BLUE_HINTS)
+    profile_type = "blue_collar" if is_blue else "white_collar"
+
+    city_raw = str(vals.get("expected_city") or "")
+    cities = [c for c in re.split(r"[,，/、;；\s]+", city_raw) if c]
+    salary = job_service.parse_salary_text(str(vals.get("expected_salary") or ""))
+
+    title_bits = [cities[0] if cities else "", skills[0] if skills else "求职目标"]
+    title = " ".join(t for t in title_bits if t).strip() or "我的求职目标"
+
+    summary_bits = []
+    if vals.get("name"):
+        summary_bits.append(str(vals["name"]))
+    if vals.get("education"):
+        summary_bits.append(str(vals["education"]))
+    if salary.get("display"):
+        summary_bits.append(f"期望 {salary['display']}")
+
+    provenance = {}
+    for key in ("skills", "certificates", "experience", "education", "expected_city", "expected_salary"):
+        meta = resume_service.field_meta(latest, key)
+        if meta:
+            provenance[key] = {
+                "confidence": meta.get("confidence"),
+                "evidence_ref": meta.get("evidence_ref"),
+                "review_status": meta.get("review_status"),
+            }
+
+    return {
+        "available": True,
+        "source": {
+            "resume_id": latest["resume_id"],
+            "resume_version_id": latest["version_id"],
+            "resume_name": latest["resume_name"],
+            "parse_status": latest["parse_status"],
+            "needs_review_keys": latest.get("needs_review_keys") or [],
+        },
+        "profile_type": profile_type,
+        "title": title,
+        "summary": " · ".join(summary_bits),
+        "skills": skills,
+        "certificates": [{"name": c, "status": "用户上传,未官方验真"} for c in certs],
+        "experience": [{"text": str(e)} for e in (vals.get("experience") or [])],
+        "education": [{"level": str(vals.get("education"))}] if vals.get("education") else [],
+        "preferences": {
+            "cities": cities,
+            "salary_min": salary.get("min"),
+            "salary_period": salary.get("period") if salary.get("period") != "negotiable" else None,
+        },
+        "constraints": {},
+        "source_resume_ids": [latest["resume_id"]],
+        "field_provenance": provenance,
+        "note": "以下内容来自简历解析,已自动带出;你只需确认或修改,不需要重新输入。",
+    }

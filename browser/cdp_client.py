@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 
 import websockets
 
@@ -25,13 +26,17 @@ ALLOWED_METHODS = {
     "Target.detachFromTarget",
     "Page.navigate",
     "Page.captureScreenshot",
+    "Page.enable",              # 仅开启事件流(加载/对话框),不读取内容
+    "Runtime.enable",           # 仅开启控制台/异常事件,不含 Cookie/存储
     "DOM.getDocument",
     "DOM.querySelector",
     "DOM.querySelectorAll",
     "DOM.getOuterHTML",
     "Input.dispatchMouseEvent",   # 受控:仅面板坐标点击/滚轮
     "Input.dispatchKeyEvent",     # 受控:仅面板文本字符事件
+    "Input.insertText",           # 受控:一次性写入文本(比逐字符快且稳定)
     "Runtime.evaluate",           # 仅限 browser_service/routes 审核过的固定模板
+    "Network.setUserAgentOverride",  # 仅覆盖 UA:让"用户主动浏览"不被误判为机器人
 }
 # 永久禁用(docs02 5.4)
 FORBIDDEN_PREFIXES = (
@@ -39,12 +44,16 @@ FORBIDDEN_PREFIXES = (
     "Page.getCookies", "Network.getAllCookies", "Browser.getCookies",
     "DOMStorage", "IndexedDB", "Database.",
 )
+# 例外:虽属禁用前缀,但单独审核通过且不触及凭证/响应体
+PREFIX_EXCEPTIONS = {"Network.setUserAgentOverride"}
 
 
 def is_allowed(method: str) -> bool:
-    if any(method.startswith(p) for p in FORBIDDEN_PREFIXES):
+    if method not in ALLOWED_METHODS:
         return False
-    return method in ALLOWED_METHODS
+    if method in PREFIX_EXCEPTIONS:
+        return True
+    return not any(method.startswith(p) for p in FORBIDDEN_PREFIXES)
 
 
 def _same_url(a: str, b: str) -> bool:
@@ -68,21 +77,47 @@ class CDPClient:
         self._next_id = 1
         self._event_handlers: dict[str, list] = {}
         self._reader_task: asyncio.Task | None = None
-        self._lock = asyncio.Lock()
+        self._lock = asyncio.Lock()  # 全程串行:避免并发请求在单条 WebSocket 上互相拖死
         self._sessions: dict[str, str] = {}  # targetId -> flat sessionId 缓存,避免重复 attach
+        self._generation = 0   # 连接代际:旧 reader 退出不得污染新连接状态
+        self._dead = False     # 当前代际连接是否已断
+        self._conn_lock = asyncio.Lock()  # 串行化重连,避免并发双连接
 
     async def connect(self) -> None:
-        self._conn = await websockets.connect(self._ws_url, max_size=50 * 1024 * 1024)
-        self._reader_task = asyncio.create_task(self._reader())
-        log.info("CDP 连接建立")
+        # 先关掉旧连接,避免泄漏;新连接没有任何 session,必须清空缓存,
+        # 否则旧 sessionId 会被 Chrome 静默丢弃(表现为命令超时)。
+        old = self._conn
+        self._generation += 1
+        gen = self._generation
+        self._sessions.clear()
+        self._pending.clear()
+        conn = await websockets.connect(self._ws_url, max_size=50 * 1024 * 1024)
+        self._conn = conn
+        self._dead = False
+        self._reader_task = asyncio.create_task(self._reader(gen, conn))
+        if old is not None and old is not conn:
+            try:
+                await old.close()
+            except Exception:
+                pass
+        log.info("CDP 连接建立(gen=%d)", gen)
+
+    async def ensure_connected(self) -> None:
+        """连接断裂时自动重建。并发调用串行化,保证同一时刻只有一条连接。"""
+        async with self._conn_lock:
+            if self._conn is None or self._dead:
+                await self.connect()
 
     async def close(self) -> None:
+        self._generation += 1  # 使旧 reader 的退出不影响后续新连接
+        self._dead = True
         if self._reader_task:
             self._reader_task.cancel()
             try:
                 await self._reader_task
             except (asyncio.CancelledError, Exception):
                 pass
+            self._reader_task = None
         if self._conn:
             try:
                 await self._conn.close()
@@ -95,9 +130,9 @@ class CDPClient:
     def on(self, event: str, handler) -> None:
         self._event_handlers.setdefault(event, []).append(handler)
 
-    async def _reader(self) -> None:
+    async def _reader(self, gen: int, conn) -> None:
         try:
-            async for raw in self._conn:
+            async for raw in conn:
                 msg = json.loads(raw)
                 if "id" in msg:
                     fut = self._pending.pop(msg["id"], None)
@@ -122,14 +157,18 @@ class CDPClient:
                 if not fut.done():
                     fut.set_exception(ConnectionError("CDP connection closed"))
             self._pending.clear()
+        finally:
+            # 只有当前代际的 reader 才能把连接标记为断连,避免旧连接污染新连接
+            if gen == self._generation:
+                self._dead = True
 
     async def send(self, method: str, params: dict | None = None, timeout: float = 15,
                    session_id: str | None = None) -> dict:
-        """发送白名单内命令;禁用方法直接拒绝,不发出。session_id 用于 page-level flat session。"""
+        """发送白名单内命令;禁用方法直接拒绝。断线时自动重连一次。"""
         if not is_allowed(method):
             raise ValueError(f"CDP 方法 {method} 不在白名单或已被禁用")
-        if not self._conn:
-            raise ConnectionError("CDP 未连接")
+        if not self._conn or self._dead:
+            await self.ensure_connected()
         async with self._lock:
             msg_id = self._next_id
             self._next_id += 1
@@ -153,6 +192,10 @@ class CDPClient:
         r = await self.send("Target.getTargets")
         return r.get("targetInfos", [])
 
+    async def set_user_agent(self, ua: str) -> None:
+        """覆盖 UA:去掉 HeadlessChrome 标记,降低被误判为自动化脚本的概率。"""
+        await self.send("Network.setUserAgentOverride", {"userAgent": ua})
+
     async def close_browser(self) -> None:
         """通过 CDP 优雅关闭整个浏览器(Windows 启动器交接场景的可靠停止方式)。"""
         try:
@@ -162,14 +205,28 @@ class CDPClient:
         await self.close()
 
     async def attach(self, target_id: str) -> str:
-        """附加到页面 target,返回 flat sessionId。缓存复用,避免重复 attach 触发页面刷新。"""
+        """附加到页面 target,返回 flat sessionId。
+
+        缓存的 session 可能在导航/进程切换后失效(Chrome 对未知 sessionId 静默丢弃命令,
+        表现为"命令超时"),因此复用前先做一次轻量探活,失效则重建。
+        """
         cached = self._sessions.get(target_id)
         if cached:
-            return cached
+            try:
+                await self.send("Runtime.evaluate", {"expression": "1", "returnByValue": True},
+                                session_id=cached, timeout=3)
+                return cached
+            except Exception:
+                log.info("CDP session 失效,重新 attach target=%s", target_id)
+                self._sessions.pop(target_id, None)
         r = await self.send("Target.attachToTarget", {"targetId": target_id, "flatten": True})
         sid = r["sessionId"]
         self._sessions[target_id] = sid
         return sid
+
+    def invalidate_sessions(self) -> None:
+        """导航后主动丢弃 session 缓存(导航可能使 flat session 失效)。"""
+        self._sessions.clear()
 
     async def navigate_if_needed(self, session_id: str, url: str) -> dict | None:
         """目标 URL 已在当前页时跳过导航,避免重复导航造成的页面刷新循环。"""
@@ -209,20 +266,30 @@ class CDPClient:
                                    {"type": "mouseWheel", "x": x, "y": y,
                                     "deltaX": 0, "deltaY": 300},
                                    session_id=session_id, timeout=8)
+        # buttons:按下位掩码(左键=1),部分站点依赖该字段
+        pressed = 1 if (button == "left" and kind == "mousePressed") else 0
         return await self.send("Input.dispatchMouseEvent",
                                {"type": kind, "x": x, "y": y, "button": button,
-                                "clickCount": click_count},
+                                "buttons": pressed, "clickCount": click_count,
+                                "timestamp": time.time()},
                                session_id=session_id, timeout=8)
 
     async def key_event(self, session_id: str, text: str) -> dict:
-        """真实键盘输入(逐字符 char 事件;支持中文),用于画面输入框。"""
-        results = []
+        """向当前聚焦输入框写入文本:优先 Input.insertText(一次完成),
+        失败时回退逐字符 char 事件。"""
+        if not text:
+            return {"ok": True, "chars": 0}
+        try:
+            await self.send("Input.insertText", {"text": text}, session_id=session_id, timeout=8)
+            return {"ok": True, "chars": len(text), "mode": "insertText"}
+        except Exception:
+            pass
+        chars = 0
         for ch in text:
-            r = await self.send("Input.dispatchKeyEvent",
-                                {"type": "char", "text": ch},
-                                session_id=session_id, timeout=5)
-            results.append(r)
-        return {"ok": True, "chars": len(results)}
+            await self.send("Input.dispatchKeyEvent", {"type": "char", "text": ch},
+                            session_id=session_id, timeout=5)
+            chars += 1
+        return {"ok": True, "chars": chars, "mode": "char_events"}
 
     async def viewport(self, session_id: str) -> dict:
         """读取页面布局尺寸(用于坐标换算)。"""

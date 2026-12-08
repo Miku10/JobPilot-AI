@@ -1,29 +1,49 @@
 """浏览器模块 HTTP API 注册(PRD 7.4/docs02 5.5)。
 
-无 Cookie 输入框;用户主动触发;读取结果仅本地使用。
-Web 面板动作(点击/输入/读取)同步到 CDP 页面,固定审核模板 + 参数化 selector,
-不执行用户提供的任意 JS;每次动作写动作日志与审计。
+无 Cookie 输入框;用户主动触发;读取结果仅本地使用;动作全程受 guard 约束:
+- 检测到验证/风控页 → 停止自动动作,返回 425,请用户在实时画面中手动完成验证;
+- 同站导航最小间隔 + 失败指数退避,不做批量抓取;
+- 点击/键入前加入人类尺度停顿。
 """
 from __future__ import annotations
 
+import asyncio
 import re
-import time
 
 from fastapi import HTTPException, Request
 
 from ..security import audit, sanitizer
+from . import guard
 
-# 动作日志(内存环形,最近 100 条;含页面动作轨迹)
+# 动作日志(内存环形,最近 100 条)
 _ACTION_LOG: list[dict] = []
 
 
 def _log_action(kind: str, detail: dict, ok: bool, error: str | None = None) -> dict:
-    entry = {"ts": time.strftime("%H:%M:%S"), "kind": kind, "ok": ok,
-             "detail": detail, "error": error}
+    entry = {"ts": time_str(), "kind": kind, "ok": ok, "detail": detail, "error": error}
     _ACTION_LOG.append(entry)
     if len(_ACTION_LOG) > 100:
         _ACTION_LOG.pop(0)
     return entry
+
+
+def time_str() -> str:
+    import time
+    return time.strftime("%H:%M:%S")
+
+
+def _verification_error(host: str, info: dict) -> HTTPException:
+    return HTTPException(
+        status_code=425,
+        detail={
+            "error_code": "NEED_USER_VERIFICATION",
+            "message": "站点要求人工验证(验证码/风控)。自动操作已暂停,请在实时画面中手动完成验证后点“我已完成验证”。",
+            "host": host,
+            "page_url": info.get("url"),
+            "page_title": info.get("title"),
+            "policy": "不破解、不绕过验证码与风控(交付包 docs03;反不正当竞争法第 13 条)",
+        },
+    )
 
 
 def register(app, user_id_from_request, manager):
@@ -31,21 +51,23 @@ def register(app, user_id_from_request, manager):
 
     @app.get("/api/v1/browser/status")
     def browser_status(request: Request):
-        return manager.status()
+        st = manager.status()
+        st["blocked_hosts"] = guard.blocked_hosts()
+        return st
 
     @app.post("/api/v1/browser/start")
     async def browser_start(request: Request, payload: dict = None):
         uid = user_id_from_request(request)
         p = payload or {}
         try:
-            result = await manager.start(p.get("binary"), uid, headless=bool(p.get("headless")))
+            result = await manager.start(p.get("binary"), uid)
         except ValueError as e:
             raise HTTPException(400, str(e))
         except RuntimeError as e:
             raise HTTPException(500, f"浏览器启动失败: {e}")
         except TimeoutError as e:
             raise HTTPException(504, str(e))
-        _log_action("start", {"headless": bool(p.get("headless"))}, True)
+        _log_action("start", {"headless": True}, True)
         return result
 
     @app.post("/api/v1/browser/stop")
@@ -70,33 +92,68 @@ def register(app, user_id_from_request, manager):
         except (ValueError, TimeoutError, ConnectionError) as e:
             raise HTTPException(502, f"CDP 调用失败: {e}")
 
-    async def _page_session():
-        """取第一个 page target 并 attach,返回 (session, session_id, page)。"""
+    async def _page_session(check_guard: bool = True):
+        """取 page target 并 attach;命中验证页时按策略暂停自动动作。"""
         s = manager.session_cdp()
         try:
             targets = await s.cdp.targets()
         except (ValueError, TimeoutError, ConnectionError) as e:
             raise HTTPException(502, f"CDP 调用失败: {e}")
-        page = next((t for t in targets if t.get("type") == "page"), None)
+        pages = [t for t in targets if t.get("type") == "page"]
+        page = next((t for t in pages if t.get("url") not in ("about:blank", "")), pages[0] if pages else None)
         if not page:
             raise HTTPException(400, "没有可操作的页面")
         session_id = await s.cdp.attach(page["targetId"])
+        if check_guard:
+            host = guard.host_of(page.get("url") or "")
+            blocked = guard.blocked(host)
+            if blocked:
+                raise _verification_error(host, blocked)
+            url, title = await guard.current_page_info(s.cdp, session_id)
+            if guard.check_page(host, url, title):
+                info = guard.blocked(host) or {"url": url, "title": title}
+                _log_action("guard.block", {"host": host, "url": url[:120]}, False, "NEED_USER_VERIFICATION")
+                raise _verification_error(host, info)
         return s, session_id, page
 
     @app.post("/api/v1/browser/navigate")
     async def browser_navigate(request: Request, payload: dict):
-        """打开用户指定的链接(SSRF 校验后)。"""
+        """打开用户指定的链接(SSRF 校验 + 同站频控退避)。"""
         uid = user_id_from_request(request)
         url = payload.get("url") or ""
         try:
             url = sanitizer.validate_source_url(url)
         except ValueError as e:
             raise HTTPException(400, f"POLICY_BLOCKED: {e}")
-        s, session_id, page = await _page_session()
+        host = guard.host_of(url)
+        allowed, wait = guard.nav_gate(host)
+        if not allowed:
+            _log_action("navigate", {"url": url}, False, f"RATE_LIMITED {wait:.1f}s")
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error_code": "SOURCE_RATE_LIMITED",
+                    "message": f"同一站点导航过于频繁,请 {wait:.1f} 秒后再试(遵循频控,不做批量抓取)。",
+                    "retry_after_seconds": round(wait, 1),
+                },
+            )
+        s = manager.session_cdp()
         try:
-            # 同 URL 跳过导航:避免反复导航造成的页面刷新循环(如 BOSS 直聘)
+            targets = await s.cdp.targets()
+            pages = [t for t in targets if t.get("type") == "page"]
+            page = next((t for t in pages if t.get("url") not in ("about:blank", "")), pages[0] if pages else None)
+            if not page:
+                raise HTTPException(400, "没有可用页面")
+            session_id = await s.cdp.attach(page["targetId"])
+            guard.note_nav(host)
+            guard.clear_dismissed(host)  # 换了页面,旧的"已确认验证"指纹作废
             result = await s.cdp.navigate_if_needed(session_id, url)
+            s.cdp.invalidate_sessions()
+            guard.note_success(host)
+        except HTTPException:
+            raise
         except (ValueError, TimeoutError, ConnectionError) as e:
+            guard.note_failure(host)
             _log_action("navigate", {"url": url}, False, str(e))
             raise HTTPException(502, f"CDP 调用失败: {e}")
         audit.log_action(uid, "browser.navigate", "browser_profile", s.profile_id,
@@ -106,15 +163,39 @@ def register(app, user_id_from_request, manager):
                 "note": "页面已在目标地址,未重复导航" if result is None else "导航完成",
                 "result": result}
 
+    @app.get("/api/v1/browser/guard")
+    def browser_guard_state(request: Request):
+        """当前被暂停(需人工验证)的站点。"""
+        return {"blocked": guard.blocked_hosts(),
+                 "hint": "在实时画面中手动完成验证后,调用 /browser/guard/resolved 恢复自动操作。"}
+
+    @app.post("/api/v1/browser/guard/resolved")
+    async def browser_guard_resolve(request: Request, payload: dict = None):
+        """用户声明已完成人工验证 → 恢复该站点自动操作(不跳过验证本身)。"""
+        uid = user_id_from_request(request)
+        host = (payload or {}).get("host") or ""
+        if not host:
+            s = manager.session
+            if s and s.endpoint:
+                targets = await s.cdp.targets()
+                page = next((t for t in targets if t.get("type") == "page"), None)
+                host = guard.host_of(page.get("url") if page else "")
+        if not host:
+            raise HTTPException(400, "未指定站点且无法从当前页面推断")
+        guard.resolve(host)
+        audit.log_action(uid, "browser.guard.resolved", "browser_profile", host, actor="user")
+        _log_action("guard.resolved", {"host": host}, True)
+        return {"ok": True, "host": host, "note": "已恢复该站点的自动操作;若站点再次要求验证,将重新暂停。"}
+
     @app.post("/api/v1/browser/act/click")
     async def browser_act_click(request: Request, payload: dict):
-        """Web 面板点击 -> 同步到 CDP 页面点击(固定模板,selector 参数化)。"""
         uid = user_id_from_request(request)
         selector = (payload.get("selector") or "").strip()
         if not selector or len(selector) > 300:
             raise HTTPException(400, "selector 必填(≤300 字符)")
         s, session_id, page = await _page_session()
         try:
+            await guard.human_pause()
             r = await s.cdp.click(session_id, selector)
         except (ValueError, TimeoutError, ConnectionError) as e:
             _log_action("click", {"selector": selector, "page": page.get("url")}, False, str(e))
@@ -127,7 +208,6 @@ def register(app, user_id_from_request, manager):
 
     @app.post("/api/v1/browser/act/type")
     async def browser_act_type(request: Request, payload: dict):
-        """Web 面板输入 -> 同步写入 CDP 页面输入框。"""
         uid = user_id_from_request(request)
         selector = (payload.get("selector") or "").strip()
         text = payload.get("text") or ""
@@ -137,6 +217,7 @@ def register(app, user_id_from_request, manager):
             raise HTTPException(400, "text 过长(≤2000)")
         s, session_id, page = await _page_session()
         try:
+            await guard.human_pause()
             r = await s.cdp.type_text(session_id, selector, text)
         except (ValueError, TimeoutError, ConnectionError) as e:
             _log_action("type", {"selector": selector}, False, str(e))
@@ -149,7 +230,6 @@ def register(app, user_id_from_request, manager):
 
     @app.post("/api/v1/browser/act/read")
     async def browser_act_read(request: Request, payload: dict):
-        """读取页面元素可见文本。"""
         selector = (payload.get("selector") or "").strip() or "body"
         s, session_id, page = await _page_session()
         try:
@@ -176,7 +256,7 @@ def register(app, user_id_from_request, manager):
         for m in re.finditer(r'<a[^>]*href="([^"]+)"[^>]*>([\s\S]{0,80}?)</a>', html or ""):
             text = re.sub(r"<[^>]+>", "", m.group(2)).strip()
             if text:
-                links.append({"url": m.group(1), "text": text[:80], "selector": None})
+                links.append({"url": m.group(1), "text": text[:80]})
             if len(links) >= 60:
                 break
         return {
@@ -188,31 +268,54 @@ def register(app, user_id_from_request, manager):
 
     @app.get("/api/v1/browser/actions")
     def browser_actions(request: Request):
-        """动作日志(Web 面板展示"做了什么")。"""
         return {"actions": list(reversed(_ACTION_LOG)), "total": len(_ACTION_LOG)}
 
-    # ---- 实时画面:截图轮询 + 坐标点击 + 键盘输入(应用内直视并操作远端页面) ----
+    # ---- 实时画面 ----
     @app.get("/api/v1/browser/screen")
-    async def browser_screen(request: Request, quality: int = 55):
-        """当前页面 JPEG 截图(base64);前端 ~800ms 轮询实现准实时画面。"""
-        s, session_id, page = await _page_session()
+    async def browser_screen(request: Request, quality: int = 60):
+        """当前页面 JPEG 截图(base64);前端轮询实现准实时画面。
+
+        验证页不做特殊拦截:画面仍可查看,便于用户手动完成验证。
+        """
+        s = manager.session_cdp()
         try:
+            targets = await s.cdp.targets()
+        except (ValueError, TimeoutError, ConnectionError) as e:
+            raise HTTPException(502, f"CDP 调用失败: {e}")
+        pages = [t for t in targets if t.get("type") == "page"]
+        page = next((t for t in pages if t.get("url") not in ("about:blank", "")), pages[0] if pages else None)
+        if not page:
+            raise HTTPException(400, "没有可截取的页面")
+        try:
+            session_id = await s.cdp.attach(page["targetId"])
             vp = await s.cdp.viewport(session_id)
             data = await s.cdp.screenshot(session_id, quality=min(max(quality, 30), 85))
+            url, title = await guard.current_page_info(s.cdp, session_id)
         except (ValueError, TimeoutError, ConnectionError) as e:
             raise HTTPException(502, f"截图失败: {e}")
+        host = guard.host_of(url or page.get("url") or "")
+        blocked = guard.blocked(host)
+        if guard.check_page(host, url, title):
+            blocked = guard.blocked(host)
+            _log_action("guard.block", {"host": host, "url": url[:120]}, False, "NEED_USER_VERIFICATION")
         return {"ok": True, "image": f"data:image/jpeg;base64,{data}",
-                "viewport": vp, "page_url": page.get("url"), "page_title": page.get("title")}
+                "viewport": vp, "page_url": url or page.get("url"),
+                "page_title": title or page.get("title"),
+                "need_verification": bool(blocked),
+                "verification_hint": ("站点要求人工验证:请在画面中手动完成,然后点“我已完成验证”恢复自动操作。"
+                                      if blocked else None)}
 
     @app.post("/api/v1/browser/screen/click")
     async def browser_screen_click(request: Request, payload: dict):
-        """画面坐标点击:前端把显示坐标换算为页面坐标后提交。"""
         uid = user_id_from_request(request)
         x, y = int(payload.get("x", 0)), int(payload.get("y", 0))
         if not (0 <= x <= 20000 and 0 <= y <= 20000):
             raise HTTPException(400, "坐标非法")
-        s, session_id, page = await _page_session()
+        # 用户在画面中的点击属于本人操作(完成人工验证正需要它),不受自动化守卫拦截
+        s, session_id, page = await _page_session(check_guard=False)
+        host = guard.host_of(page.get("url") or "")
         try:
+            await guard.human_pause(90, 260)
             await s.cdp.mouse_event(session_id, "mousePressed", x, y)
             await s.cdp.mouse_event(session_id, "mouseReleased", x, y)
         except (ValueError, TimeoutError, ConnectionError) as e:
@@ -225,25 +328,32 @@ def register(app, user_id_from_request, manager):
 
     @app.post("/api/v1/browser/screen/scroll")
     async def browser_screen_scroll(request: Request, payload: dict):
-        y = int(payload.get("y", 0))
-        s, session_id, _ = await _page_session()
+        dy = int(payload.get("dy", 0))
+        if abs(dy) > 2000:
+            dy = 2000 if dy > 0 else -2000
+        # 画面滚动属于用户本人浏览,不受自动化守卫拦截
+        s, session_id, _ = await _page_session(check_guard=False)
         try:
-            await s.cdp.mouse_event(session_id, "wheel", 200, 200) if y == 0 else None
-            if y != 0:
-                await s.cdp.scroll_to(session_id, y)
+            await s.cdp.send("Input.dispatchMouseEvent",
+                             {"type": "mouseWheel", "x": 640, "y": 360, "deltaX": 0, "deltaY": dy},
+                             session_id=session_id, timeout=8)
         except (ValueError, TimeoutError, ConnectionError) as e:
             raise HTTPException(502, f"滚动失败: {e}")
+        _log_action("screen.scroll", {"dy": dy}, True)
         return {"ok": True}
 
     @app.post("/api/v1/browser/screen/type")
     async def browser_screen_type(request: Request, payload: dict):
-        """向画面当前聚焦输入框逐字符输入(真实键盘事件,支持中文)。"""
+        """向画面当前聚焦输入框写入文本(真实键盘事件,支持中文)。"""
         uid = user_id_from_request(request)
         text = payload.get("text") or ""
         if len(text) > 500:
             raise HTTPException(400, "文本过长(≤500)")
-        s, session_id, page = await _page_session()
+        # 画面键入用于用户自己输入(登录/验证需要),不受自动化守卫拦截
+        s, session_id, page = await _page_session(check_guard=False)
+        host = guard.host_of(page.get("url") or "")
         try:
+            await guard.human_pause(120, 360)
             r = await s.cdp.key_event(session_id, text)
         except (ValueError, TimeoutError, ConnectionError) as e:
             _log_action("screen.type", {"length": len(text)}, False, str(e))
