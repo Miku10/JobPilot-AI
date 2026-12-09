@@ -19,6 +19,7 @@ from fastapi.templating import Jinja2Templates
 from . import config
 from .agent import orchestrator as agent
 from .browser import browser_service
+from .browser.capture_inbox import CAPTURE_INBOX_HTML
 from .browser.routes import register as register_browser_routes
 from .db import database
 from .security import audit, sanitizer
@@ -712,6 +713,16 @@ async def api_delete_all(request: Request, payload: dict):
 # ================= V1.3 增量 API(docs07 第三节) =================
 
 # ---- 市场洞察 ----
+@app.get("/capture-inbox", include_in_schema=False)
+async def capture_inbox():
+    """采集桥页:https 页面的书签通过它把正文投递到本地服务。
+
+    存在理由:Chrome 禁止 https 页面向 http 地址发起 fetch(混合内容,含 127.0.0.1)。
+    正文只经 postMessage 在浏览器内传递,不进 URL、不进服务日志。
+    """
+    return HTMLResponse(CAPTURE_INBOX_HTML)
+
+
 # ---- 浏览器书签采集(用户本人点击书签,把当前页可见正文交给本机) ----
 _CAPTURE_CORS = {
     "Access-Control-Allow-Origin": "*",          # 不携带凭证,允许任意 https 页面调用

@@ -394,6 +394,8 @@ def capture_history(user_id: str, limit: int = 20) -> list[dict]:
 _BOOKMARKLET_JS = r"""javascript:(function(){
   var TOKEN = "__TOKEN__";
   var ENDPOINT = "__ENDPOINT__";
+  var INBOX = "__INBOX__";
+  var INBOX_ORIGIN = "__INBOX_ORIGIN__";
   function pickText(){
     var sel = ['article','main','.job-detail','.job-description','.job-sec','#job-detail',
                '.position-detail','.job-info','.content'];
@@ -431,7 +433,40 @@ _BOOKMARKLET_JS = r"""javascript:(function(){
         + '请改用 JobPilot「数据连接 → 采集器」:在岗位页 Ctrl+A/Ctrl+C 复制后粘贴,无需装书签。');
     }
   }
-  var txt = (pickText()||'')
+  function bridgeSend(payload){
+    var win = window.open(INBOX, 'jobpilotCapture', 'width=620,height=720');
+    if (!win) {
+      alert('浏览器拦截了新窗口。请允许本站弹窗后重试,或直接改用 JobPilot「采集器」粘贴正文。');
+      return;
+    }
+    var done = false;
+    function onMsg(ev){
+      var d = ev.data || {};
+      if (d.__jobpilot_ready && !done) {
+        done = true;
+        try {
+          win.postMessage({
+            __jobpilot_capture: 1,
+            token: TOKEN,
+            page_url: location.href,
+            page_title: document.title || '',
+            text: payload
+          }, INBOX_ORIGIN);
+          window.removeEventListener('message', onMsg);
+        } catch (e) {
+          alert('投递失败:' + e + '\n可改用「采集器」粘贴正文。');
+        }
+      }
+    }
+    window.addEventListener('message', onMsg);
+    setTimeout(function(){ if (!done) { try { win.postMessage({ __jobpilot_ping: 1 }, INBOX_ORIGIN); } catch (e) {} } }, 600);
+    setTimeout(function(){
+      if (!done) {
+        window.removeEventListener('message', onMsg);
+        alert('桥页未响应。请改用 JobPilot「数据连接 → 采集器」粘贴正文。');
+      }
+    }, 8000);
+  }  var txt = (pickText()||'')
       .replace(/[ \t\u3000]+/g,' ')
       .replace(/\n{3,}/g,'\n\n')
       .slice(0, 20000);
@@ -442,6 +477,9 @@ _BOOKMARKLET_JS = r"""javascript:(function(){
       + '标题: ' + (document.title||'').slice(0,40) + '\n\n'
       + '只发送页面文字;不读取、不上传 Cookie、登录状态或浏览器存储。');
   if (!ok) return;
+  // https 页面无法向 http 地址发 fetch(Chrome 混合内容限制,127.0.0.1 同样被拦),
+  // 改走桥页:顶层导航不受限制,正文通过 postMessage 在浏览器内投递(不进 URL/日志)。
+  if (location.protocol === 'https:' && ENDPOINT.indexOf('http://') === 0) { bridgeSend(txt); return; }
   var body = JSON.stringify({
     token: TOKEN,
     page_url: location.href,
@@ -488,6 +526,11 @@ def bookmarklet_js(app_origin: str, token: str) -> str:
     safe_token = str(token).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     endpoint = str(app_origin).rstrip("/") + "/api/v1/capture"
     safe_endpoint = endpoint.replace("\\", "\\\\").replace('"', '\\"')
+    inbox = str(app_origin).rstrip("/") + "/capture-inbox"
+    safe_inbox = inbox.replace("\\", "\\\\").replace('"', '\\"')
+    safe_origin = str(app_origin).rstrip("/").replace("\\", "\\\\").replace('"', '\\"')
     return (_BOOKMARKLET_JS
             .replace("__TOKEN__", safe_token)
-            .replace("__ENDPOINT__", safe_endpoint))
+            .replace("__ENDPOINT__", safe_endpoint)
+            .replace("__INBOX_ORIGIN__", safe_origin)
+            .replace("__INBOX__", safe_inbox))
