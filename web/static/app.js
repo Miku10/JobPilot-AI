@@ -399,7 +399,17 @@ async function renderDashboard() {
         </div>
         <div class="agent-input"><input type="text" id="quickAgentInput" placeholder="例如:找深圳 18K 以上的 AI 产品经理岗位..."/><button id="quickAgentSend">开始分析 →</button></div>
         <div class="panel-head" style="margin-top:var(--s5)"><h3>为你发现的机会</h3><button class="text-link" data-nav="jobs">查看全部岗位 ↗</button></div>
-        <div class="job-list">${recommends.length ? recommends.map(({ m, j }) => jobCardHtml(m, j)).join("") : '<div class="empty-state">创建画像并导入岗位后,这里会展示带理由的推荐。<br/>匹配分是辅助筛选信号,不代表录用概率。</div>'}</div>
+        <div class="job-list">${recommends.length ? recommends.map(({ m, j }) => jobCardHtml(m, j)).join("") : `<div class="empty-state">
+              <strong style="font-size:13.5px">这里还没有内容</strong>
+              <div class="micro" style="margin-top:6px">三步之内就能开始,任选一种:</div>
+              <div class="row-actions" style="justify-content:center;margin-top:12px;flex-wrap:wrap">
+                <button class="btn btn-primary btn-sm" onclick="syncPublicJobs(this)">同步公开岗位</button>
+                <button class="btn btn-secondary btn-sm" onclick="openPasteModal()">粘贴一个岗位</button>
+                <button class="btn btn-quiet btn-sm" onclick="openProfileModal()">创建求职画像</button>
+              </div>
+              <div class="micro" style="margin-top:10px">在任意招聘页 Ctrl+A / Ctrl+C,回到这里按 <b>Ctrl+V</b> 会直接弹出采集窗。</div>
+              <div class="micro" style="margin-top:4px">匹配分是辅助筛选信号,不代表录用概率。</div>
+            </div>`}</div>
       </section>
       <aside class="card panel">
         <div class="panel-head"><h3>数据来源状态</h3><button class="text-link" data-nav="sources">管理 ↗</button></div>
@@ -495,9 +505,12 @@ async function renderJobs() {
         <div class="tabs"><button class="tab active" id="tabAll">全部岗位</button><button class="tab" id="tabSaved">已收藏</button></div>
         <small id="jobCount">加载中…</small>
       </div>
-      <div style="display:flex;gap:8px;margin-bottom:12px">
-        <button class="btn btn-secondary btn-sm" id="fImport">＋ 手动导入岗位</button>
-        <button class="btn btn-primary btn-sm" id="fRunMatch">✧ 执行匹配</button>
+      <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+        <button class="btn btn-primary btn-sm" id="fPaste">粘贴采集岗位</button>
+        <button class="btn btn-secondary btn-sm" id="fSyncPublic">同步公开岗位</button>
+        <button class="btn btn-quiet btn-sm" id="fImport">手动填写</button>
+        <button class="btn btn-quiet btn-sm" id="fRunMatch">执行匹配</button>
+        <span class="micro" style="margin-left:auto;align-self:center">在招聘页 Ctrl+A / Ctrl+C 后,回本页按 Ctrl+V 也可直接采集</span>
       </div>
       <div class="job-list" id="jobList"><p class="note">加载中…</p></div>
     </div>
@@ -514,7 +527,25 @@ async function renderJobs() {
     if (sort === "salary") jobs.sort((a, b) => (b.salary.min || 0) - (a.salary.min || 0));
     const box = document.getElementById("jobList");
     document.getElementById("jobCount").textContent = `找到 ${jobs.length} 个岗位`;
-    if (!jobs.length) { box.innerHTML = '<div class="empty-state">没有匹配的岗位。试试手动导入、同步公共招聘网,或清除筛选条件。</div>'; return; }
+    if (!jobs.length) {
+      const filtered = kw || city || track || source || showSavedOnly;
+      if (filtered) {
+        box.innerHTML = `<div class="empty-state">没有符合筛选条件的岗位。
+          <div class="row-actions" style="justify-content:center;margin-top:10px">
+            <button class="btn btn-secondary btn-sm" onclick="clearJobFilters()">清除筛选条件</button></div></div>`;
+      } else {
+        box.innerHTML = `<div class="empty-state">
+          <strong style="font-size:13.5px">岗位库还是空的</strong>
+          <div class="micro" style="margin-top:6px">两种方式,都不需要装任何东西:</div>
+          <div class="row-actions" style="justify-content:center;margin-top:12px">
+            <button class="btn btn-primary btn-sm" onclick="syncPublicJobs(this)">同步公开岗位(约 20-100 条)</button>
+            <button class="btn btn-secondary btn-sm" onclick="openPasteModal()">粘贴一个岗位</button>
+          </div>
+          <div class="micro" style="margin-top:10px">公开岗位来自中国公共招聘网(官方公开信息);粘贴采集适用于 BOSS / 智联 / 鱼泡等你自己看到的页面。</div>
+        </div>`;
+      }
+      return;
+    }
     box.innerHTML = jobs.map((j) => `
       <article class="job-row" onclick="openJobDetail('${j.id}')" style="cursor:pointer">
         <div class="job-main">
@@ -534,6 +565,8 @@ async function renderJobs() {
   document.getElementById("tabAll").onclick = () => { showSavedOnly = false; document.getElementById("tabAll").classList.add("active"); document.getElementById("tabSaved").classList.remove("active"); load(); };
   document.getElementById("tabSaved").onclick = () => { showSavedOnly = true; document.getElementById("tabSaved").classList.add("active"); document.getElementById("tabAll").classList.remove("active"); load(); };
   document.getElementById("fImport").onclick = openImportModal;
+  document.getElementById("fPaste").onclick = () => openPasteModal();
+  document.getElementById("fSyncPublic").onclick = (e) => syncPublicJobs(e.currentTarget);
   document.getElementById("fRunMatch").onclick = async () => {
     if (!state.currentProfileId) { toast("请先创建求职画像"); return openProfileModal(); }
     toast("匹配任务执行中…");
@@ -1099,9 +1132,11 @@ async function renderSources() {
         </div>
       </div>
     </div>
+    <div class="callout" style="margin-top:var(--s4)"><strong>最省事的用法:在岗位详情页 Ctrl+A / Ctrl+C,回到本应用任意页面按 Ctrl+V。</strong>
+      <div class="micro" style="margin-top:4px">下面的书签方式可选,装好后点一下即可采集。</div></div>
     <div class="card panel" id="captureCard" style="margin-top:var(--s4)">
       <div class="panel-head">
-        <h3>浏览器书签采集</h3>
+        <h3>采集岗位内容</h3>
         <span class="tag blue">用户本人触发 · 不接触 Cookie</span>
       </div>
       <div id="captureCardBody"><div class="empty-state">加载中…</div></div>
@@ -1286,46 +1321,75 @@ async function loadCaptureCard() {
   }
 }
 
-/** 采集器:解析预览 -> 可编辑字段 -> 确认入库 */
-async function capturePreview(token) {
-  const out = document.getElementById("capPreviewBox");
-  const text = document.getElementById("capText").value;
-  const url = document.getElementById("capUrl").value.trim();
-  if (text.trim().length < 20) { toast("内容太短,请复制岗位页面正文"); return; }
-  out.innerHTML = '<div class="empty-state" style="padding:16px">解析中…</div>';
+/** 一键同步公开岗位(官方公开数据,零配置) */
+window.syncPublicJobs = async function (btn) {
+  const old = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "同步中…"; }
+  toast("正在拉取中国公共招聘网的公开岗位…");
   try {
-    const p = await api("POST", "/capture/preview", { token, text, page_url: url });
-    const noteList = (p.confidence_notes || []);
-    out.innerHTML = `
-      <div class="panel-head"><h3>识别结果(可修改)</h3><span class="micro">${p.text_length} 字符 · ${esc(p.source_name)}</span></div>
+    const r = await api("POST", "/sources/mohrss/sync", { pages: 2, keyword: "", area: "" });
+    if (r.ok) {
+      toast(`已同步:新增 ${r.imported} 条,更新 ${r.updated} 条`);
+      renderPage("jobs");
+    } else {
+      toast("同步失败:" + (r.error || "未知错误"));
+      if (btn) { btn.disabled = false; btn.textContent = old; }
+    }
+  } catch (e) {
+    toast("同步失败:" + e.message);
+    if (btn) { btn.disabled = false; btn.textContent = old; }
+  }
+};
+
+window.clearJobFilters = function () {
+  ["fKeyword", "fCity"].forEach((id) => { const el = document.getElementById(id); if (el) el.value = ""; });
+  ["fTrack", "fSource", "fSort"].forEach((id) => { const el = document.getElementById(id); if (el) el.value = ""; });
+  renderPage("jobs");
+};
+
+/** 采集编辑器(可复用):解析预览 -> 字段可改 -> 确认入库。pre 为元素 id 前缀。 */
+async function mountCaptureEditor(opts) {
+  const { box, text, url, token, channel = "paste", pre = "cf", onDone } = opts;
+  if (!box) return;
+  box.innerHTML = '<div class="empty-state" style="padding:16px">识别中…</div>';
+  try {
+    const p = await api("POST", "/capture/preview", { token, text, page_url: url || "" });
+    const noteList = p.confidence_notes || [];
+    const id = (k) => pre + k;
+    box.innerHTML = `
+      <div class="panel-head"><h3>识别结果(可修改)</h3>
+        <span class="micro">${p.text_length} 字符 · ${esc(p.source_name)}</span></div>
       ${noteList.length ? `<div class="callout warn" style="margin-bottom:var(--s3)">
           <strong>${noteList.length} 项需要确认</strong>
           <div class="micro" style="margin-top:4px">${noteList.map(esc).join(" · ")}</div></div>` : ""}
       <div class="field-grid">
-        <div class="field"><label for="cfTitle">岗位名称 *</label><input type="text" id="cfTitle" value="${esc(p.title)}"/></div>
-        <div class="field"><label for="cfCompany">公司</label><input type="text" id="cfCompany" value="${esc(p.company_name || "")}"/></div>
-        <div class="field"><label for="cfCity">城市</label><input type="text" id="cfCity" value="${esc(p.city || "")}"/></div>
-        <div class="field"><label for="cfSalary">薪资(如 25-35K 或 400-500元/天)</label>
-          <input type="text" id="cfSalary" value="${esc(p.salary_display || "")}"/></div>
-        <div class="field" style="grid-column:span 2"><label for="cfTrack">职业类型</label>
-          <select id="cfTrack">
+        <div class="field"><label for="${id("Title")}">岗位名称 *</label>
+          <input type="text" id="${id("Title")}" value="${esc(p.title)}"/></div>
+        <div class="field"><label for="${id("Company")}">公司</label>
+          <input type="text" id="${id("Company")}" value="${esc(p.company_name || "")}"/></div>
+        <div class="field"><label for="${id("City")}">城市</label>
+          <input type="text" id="${id("City")}" value="${esc(p.city || "")}"/></div>
+        <div class="field"><label for="${id("Salary")}">薪资(如 25-35K 或 400-500元/天)</label>
+          <input type="text" id="${id("Salary")}" value="${esc(p.salary_display || "")}"/></div>
+        <div class="field" style="grid-column:span 2"><label for="${id("Track")}">职业类型</label>
+          <select id="${id("Track")}">
             <option value="white_collar" ${p.career_track !== "blue_collar" ? "selected" : ""}>白领 / 专业型</option>
             <option value="blue_collar" ${p.career_track === "blue_collar" ? "selected" : ""}>蓝领 / 技能型</option>
           </select></div>
-        <div class="field" style="grid-column:span 4"><label for="cfDesc">岗位正文(可删掉无关内容)</label>
-          <textarea id="cfDesc" style="min-height:110px">${esc(p.description_text)}</textarea></div>
+        <div class="field" style="grid-column:span 4"><label for="${id("Desc")}">岗位正文(可删掉无关内容)</label>
+          <textarea id="${id("Desc")}" style="min-height:110px">${esc(p.description_text)}</textarea></div>
       </div>
       <label class="checkline" style="display:flex;margin:var(--s3) 0">
-        <input type="checkbox" id="cfAttest" checked/> 我确认以上内容是我本人主动获取并有权处理,仅用于个人求职辅助
+        <input type="checkbox" id="${id("Attest")}" checked/> 我确认以上内容是我本人主动获取并有权处理,仅用于个人求职辅助
       </label>
       <div class="row-actions">
-        <button class="btn btn-primary btn-sm" id="cfSave">确认入库</button>
-        <button class="btn btn-secondary btn-sm" id="cfCancel">放弃</button>
+        <button class="btn btn-primary btn-sm" id="${id("Save")}">确认入库</button>
+        <button class="btn btn-secondary btn-sm" id="${id("Cancel")}">放弃</button>
         <span class="micro" style="margin-left:auto">来源:${esc(p.capture_host || "本机粘贴")} · 平台许可待确认</span>
       </div>`;
-    document.getElementById("cfCancel").onclick = () => { out.innerHTML = ""; };
-    document.getElementById("cfSave").onclick = async () => {
-      const btn = document.getElementById("cfSave");
+    document.getElementById(id("Cancel")).onclick = () => { box.innerHTML = ""; };
+    document.getElementById(id("Save")).onclick = async () => {
+      const btn = document.getElementById(id("Save"));
       btn.disabled = true; btn.textContent = "入库中…";
       try {
         const r = await api("POST", "/capture", {
@@ -1333,35 +1397,111 @@ async function capturePreview(token) {
           page_url: url || undefined,
           page_title: "",
           text,
-          attested: document.getElementById("cfAttest").checked,
-          channel: "paste",
+          attested: document.getElementById(id("Attest")).checked,
+          channel,
           overrides: {
-            title: document.getElementById("cfTitle").value,
-            company_name: document.getElementById("cfCompany").value,
-            city: document.getElementById("cfCity").value,
-            career_track: document.getElementById("cfTrack").value,
-            salary_text: document.getElementById("cfSalary").value,
-            description_text: document.getElementById("cfDesc").value,
+            title: document.getElementById(id("Title")).value,
+            company_name: document.getElementById(id("Company")).value,
+            city: document.getElementById(id("City")).value,
+            career_track: document.getElementById(id("Track")).value,
+            salary_text: document.getElementById(id("Salary")).value,
+            description_text: document.getElementById(id("Desc")).value,
           },
         });
-        out.innerHTML = `<div class="callout ok"><strong class="text-ok">已入库${r.status === "updated" ? "(已存在,更新)" : ""}</strong>
+        box.innerHTML = `<div class="callout ok"><strong class="text-ok">已入库${r.status === "updated" ? "(已存在,更新)" : ""}</strong>
           <div class="micro" style="margin-top:4px">${esc(r.title)} · ${esc(r.company_name || "—")} · ${esc(r.city || "—")} · ${esc(r.salary_display || "面议")} · ${esc(r.source_name)}</div>
-          <div class="micro">${esc(r.note)}</div>
-          <div class="row-actions" style="margin-top:8px">
-            <button class="btn btn-primary btn-sm" onclick="renderPage('jobs')">去岗位发现</button>
-            <button class="btn btn-secondary btn-sm" onclick="loadCaptureCard()">继续采集</button>
-          </div></div>`;
-        toast("已入库并排队匹配");
+          <div class="micro">${esc(r.note)}</div></div>`;
+        toast("已入库" + (r.matched_queued ? ",正在匹配" : ""));
+        if (onDone) onDone(r);
       } catch (e) {
         toast(e.message);
         btn.disabled = false; btn.textContent = "确认入库";
       }
     };
   } catch (e) {
-    out.innerHTML = `<div class="callout danger"><strong class="text-danger">解析失败</strong>
+    box.innerHTML = `<div class="callout danger"><strong class="text-danger">识别失败</strong>
       <div class="micro" style="margin-top:4px">${esc(e.message)}</div></div>`;
   }
 }
+
+/** 采集器标签页入口 */
+async function capturePreview(token) {
+  const box = document.getElementById("capPreviewBox");
+  const text = document.getElementById("capText").value;
+  const url = document.getElementById("capUrl").value.trim();
+  if (text.trim().length < 20) { toast("内容太短,请复制岗位页面正文"); return; }
+  await mountCaptureEditor({
+    box, text, url, token, channel: "paste", pre: "cf",
+    onDone: () => setTimeout(() => loadCaptureCard(), 1200),
+  });
+}
+
+/** 判断粘贴内容是否像岗位页面(避免把普通文本当成采集) */
+function looksLikeJobPage(t) {
+  if (!t || t.length < 120) return false;
+  const keys = ["职责", "任职要求", "薪资", "经验", "学历", "公司", "岗位", "招聘", "全职", "兼职", "工期", "结算"];
+  return keys.filter((k) => t.includes(k)).length >= 3;
+}
+
+/** 全局粘贴采集:在任意招聘页 Ctrl+A/Ctrl+C,回到应用按 Ctrl+V 即出采集窗 */
+window.openPasteModal = async function (presetText) {
+  const info = await api("GET", "/capture/info").catch(() => null);
+  if (!info) { toast("采集服务不可用"); return; }
+  const text = presetText || "";
+  openModal(`
+    <div class="modal-head"><h3>粘贴岗位内容</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+    <div class="notice-box">在招聘网站的<b>岗位详情页</b>按 <b>Ctrl+A</b> 全选、<b>Ctrl+C</b> 复制,在这里按 <b>Ctrl+V</b>。
+      识别结果可以逐字段修改后再入库。</div>
+    <div class="field"><label for="pmUrl">页面地址(可选,用于识别来源站点)</label>
+      <input type="text" id="pmUrl" placeholder="https://www.zhipin.com/job_detail/....html"/></div>
+    <div id="pmBox">${text ? "" : '<div class="empty-state" style="padding:22px 12px">等待粘贴…(按 Ctrl+V)</div>'}</div>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" onclick="closeModal()">关闭</button>
+      <button class="btn btn-primary" id="pmParse" ${text ? "" : "disabled"}>识别并入库</button>
+    </div>`);
+  const run = (t) => {
+    if (!t || t.trim().length < 20) { toast("内容太短,请在岗位详情页全选复制"); return; }
+    mountCaptureEditor({
+      box: document.getElementById("pmBox"),
+      text: t,
+      url: (document.getElementById("pmUrl") || {}).value || "",
+      token: info.token, channel: "paste", pre: "pm",
+      onDone: () => { toast("已加入岗位库"); setTimeout(() => { closeModal(); renderPage("jobs"); }, 900); },
+    });
+  };
+  if (text) run(text);
+  document.getElementById("pmParse").onclick = () => {
+    const el = document.getElementById("pmBox");
+    const t = el && el.dataset.pasted ? el.dataset.pasted : lastPasteText;
+    run(t || "");
+  };
+  // 弹窗内直接粘贴也接住
+  document.getElementById("modalBox").addEventListener("paste", (e) => {
+    const t = (e.clipboardData || window.clipboardData).getData("text");
+    if (t && t.length > 20) {
+      e.preventDefault();
+      lastPasteText = t;
+      const box = document.getElementById("pmBox");
+      if (box) box.dataset.pasted = t;
+      const btn = document.getElementById("pmParse");
+      if (btn) btn.disabled = false;
+      run(t);
+    }
+  });
+};
+
+let lastPasteText = "";
+document.addEventListener("paste", (e) => {
+  const el = document.activeElement;
+  const inField = el && (el.tagName === "TEXTAREA" || el.tagName === "INPUT" || el.isContentEditable);
+  if (inField) return;                       // 用户正在输入框里粘贴,不抢事件
+  const t = (e.clipboardData || window.clipboardData) || {};
+  const text = t.getData ? t.getData("text") : "";
+  if (!looksLikeJobPage(text)) return;       // 不像岗位页就不打扰
+  lastPasteText = text;
+  e.preventDefault();
+  window.openPasteModal(text);
+});
 
 // ---- 本地浏览器模块交互(面板内联;无原生弹窗) ----
 async function renderActLog() {
