@@ -404,21 +404,32 @@ _BOOKMARKLET_JS = r"""javascript:(function(){
     return document.body ? document.body.innerText : '';
   }
   function fallback(txt){
-    // 连不上服务(地址不对/服务未启动/浏览器拦截本地网络访问)时的降级:
-    // 把正文放进剪贴板,引导用户改用无需安装的「采集器」粘贴。
-    var copied = false;
-    try {
-      var ta = document.createElement('textarea');
-      ta.value = txt;
-      ta.style.position = 'fixed'; ta.style.left = '-9999px';
-      document.body.appendChild(ta); ta.focus(); ta.select();
-      copied = document.execCommand('copy');
-      document.body.removeChild(ta);
-    } catch (e) { copied = false; }
-    alert('无法连接 JobPilot 服务:\n' + ENDPOINT + '\n\n'
-      + (copied ? '页面文字已复制到剪贴板。\n'
-                 + '请回到 JobPilot「数据连接 → 采集器」粘贴,无需装书签。'
-                : '复制失败。请改用 JobPilot「数据连接 → 采集器」粘贴页面文字。'));
+    // 连不上服务(地址不对/服务未启动/浏览器拦截本地网络访问)时的降级。
+    // 注意:此处已不在用户点击手势内,execCommand 复制不可靠,
+    // 改为弹出一个带 selectable 文本的窗口,用户 Ctrl+A/Ctrl+C 即可。
+    var w = window.open('', '_blank');
+    var doc = w ? w.document : null;
+    var html = '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+      + '<title>JobPilot 采集内容(服务不可达)</title>'
+      + '<body style="font-family:system-ui,\'Microsoft YaHei\',sans-serif;max-width:820px;margin:24px auto;padding:0 16px;color:#17213a">'
+      + '<h3 style="margin:0 0 6px">无法连接 JobPilot 服务</h3>'
+      + '<p style="color:#55607a;font-size:13px;line-height:1.7;margin:0 0 10px">'
+      + '目标地址:' + ENDPOINT + '<br>'
+      + '请确认服务已启动且地址正确。<b>下面的内容没有丢</b>:点击文本框 → Ctrl+A → Ctrl+C,'
+      + '回到 JobPilot「数据连接 → 采集器」粘贴即可(无需装书签、无需 Cookie)。</p>'
+      + '<textarea readonly style="width:100%;height:420px;box-sizing:border-box;'
+      + 'font-size:13px;line-height:1.6;padding:10px;border:1px solid #cfD7e6;border-radius:8px">'
+      + '</textarea></body>';
+    if (doc) {
+      doc.write(html);
+      doc.close();
+      var ta = doc.querySelector('textarea');
+      if (ta) { ta.value = txt; ta.focus(); ta.select(); }
+    } else {
+      // 弹窗被拦截:退回 alert 提示
+      alert('无法连接 JobPilot 服务:\n' + ENDPOINT + '\n\n'
+        + '请改用 JobPilot「数据连接 → 采集器」:在岗位页 Ctrl+A/Ctrl+C 复制后粘贴,无需装书签。');
+    }
   }
   var txt = (pickText()||'')
       .replace(/[ \t\u3000]+/g,' ')

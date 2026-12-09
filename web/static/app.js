@@ -165,6 +165,49 @@ function connectSSE() {
   window.addEventListener("beforeunload", () => { try { es.close(); } catch {} }, { once: true });
 }
 
+/** 智能复制:Clipboard API 仅在安全上下文可用(HTTP+非本机地址时不存在),逐级降级。 */
+async function copyTextSmart(text, hintAfter) {
+  const finish = (r) => { window.__lastCopyMethod = r.method; return r; };
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return finish({ ok: true, method: "clipboard" });
+    }
+  } catch {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    ta.style.top = "0";
+    ta.setAttribute("readonly", "");
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    if (ok) return finish({ ok: true, method: "execCommand" });
+  } catch {}
+  openModal(`
+    <div class="modal-head"><h3>请手动复制(全选后 Ctrl+C)</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+    <p class="note">浏览器未能直接写入剪贴板(HTTP 页面受限)。请点击下方文本框 → Ctrl+A → Ctrl+C:</p>
+    <div class="field"><textarea id="copyFallback" readonly style="min-height:220px;font-family:Consolas,monospace"></textarea></div>
+    ${hintAfter ? `<p class="note">${esc(hintAfter)}</p>` : ""}
+    <div class="modal-actions"><button class="btn btn-primary" onclick="closeModal()">我已复制</button></div>`);
+  const fb = document.getElementById("copyFallback");
+  if (fb) {
+    fb.value = text;
+    fb.scrollTop = 0;           // 从 javascript: 开头显示,避免看起来像乱码片段
+    fb.setSelectionRange(0, text.length);
+  }
+  setTimeout(() => {
+    const el = document.getElementById("copyFallback");
+    if (el) { el.focus(); el.setSelectionRange(0, el.value.length); el.scrollTop = 0; }
+  }, 60);
+  return finish({ ok: false, method: "manual" });
+}
+
 // ---------- 路由 ----------
 const PAGE_KEYS = ["dashboard", "jobs", "monitors", "agent", "resumes", "progress",
                    "sources", "settings", "market", "career", "growth", "workshop"];
@@ -1115,6 +1158,13 @@ async function loadCaptureCard() {
       api("GET", "/capture/history?limit=8").catch(() => []),
     ]);
     box.innerHTML = `
+      ${!window.isSecureContext ? `<div class="callout warn" style="margin-bottom:var(--s4)">
+          <strong>当前通过 HTTP + IP 地址访问,浏览器已禁用剪贴板写入</strong>
+          <div class="micro" style="margin-top:4px">这不是采集功能的问题:Chrome 只允许 HTTPS 或 127.0.0.1/localhost 写入剪贴板。三条免复制的路子:</div>
+          <div class="micro">① <b>用「采集器」标签</b>(推荐):Ctrl+A 复制页面 → 粘贴 → 解析 → 入库,全程不需要剪贴板 API;</div>
+          <div class="micro">② <b>拖拽书签</b>:直接把按钮拖到书签栏,不经过复制;</div>
+          <div class="micro">③ 想用上「复制」按钮:做本机端口转发后访问 <code>http://127.0.0.1:8000</code>(例:<code>ssh -L 8000:127.0.0.1:8000 miku@192.168.66.130</code>),或给服务配 HTTPS。</div>
+        </div>` : ""}
       <div class="tabs" role="tablist" style="margin-bottom:var(--s4)">
         <button class="tab active" data-ctab="collector">采集器(推荐)</button>
         <button class="tab" data-ctab="drag">拖拽书签</button>
@@ -1214,10 +1264,11 @@ async function loadCaptureCard() {
     });
 
     const doCopy = async () => {
-      try {
-        await navigator.clipboard.writeText(info.bookmarklet);
-        toast("已复制。粘到书签网址栏后,记得手动补上 javascript: 前缀");
-      } catch { toast("复制失败,请改用「采集器」粘贴"); }
+      // 三层降级:Clipboard API(HTTP+非本机地址下不存在) → execCommand → 弹出可选全文
+      const r = await copyTextSmart(info.bookmarklet,
+        "粘贴到书签的「网址/URL」栏后,Chrome 会抹掉开头的 javascript:,请手动补回。");
+      if (r.ok) toast(r.method === "clipboard" ? "已复制" : "已复制(兼容方式)");
+      // 全部失败时 copyTextSmart 已展示可选中全文
     };
     ["copyBookmark", "copyBookmark2"].forEach((id) => {
       const el = document.getElementById(id);
