@@ -81,6 +81,7 @@ class CDPClient:
         self._sessions: dict[str, str] = {}  # targetId -> flat sessionId 缓存,避免重复 attach
         self._generation = 0   # 连接代际:旧 reader 退出不得污染新连接状态
         self._dead = False     # 当前代际连接是否已断
+        self._pointer_held = False  # 画面拖动期间是否处于按下状态(决定 buttons 位掩码)
         self._conn_lock = asyncio.Lock()  # 串行化重连,避免并发双连接
 
     async def connect(self) -> None:
@@ -91,6 +92,7 @@ class CDPClient:
         gen = self._generation
         self._sessions.clear()
         self._pending.clear()
+        self._pointer_held = False   # 新连接不继承按下状态,避免首个 move 带错 buttons
         conn = await websockets.connect(self._ws_url, max_size=50 * 1024 * 1024)
         self._conn = conn
         self._dead = False
@@ -259,20 +261,64 @@ class CDPClient:
         return r.get("data", "")
 
     async def mouse_event(self, session_id: str, kind: str, x: int, y: int,
-                          button: str = "left", click_count: int = 1) -> dict:
-        """真实鼠标事件(mousePressed/mouseReleased/mouseWheel),用于画面点击。"""
+                          button: str = "left", click_count: int = 1,
+                          held: bool | None = None) -> dict:
+        """真实鼠标事件(mousePressed/mouseMoved/mouseReleased/mouseWheel)。
+
+        buttons 位掩码必须与按下状态一致:拖动过程中若为 0,页面会认为
+        鼠标已松开,滑块类交互直接失效(此前正是这个问题)。
+        """
         if kind == "wheel":
             return await self.send("Input.dispatchMouseEvent",
                                    {"type": "mouseWheel", "x": x, "y": y,
                                     "deltaX": 0, "deltaY": 300},
                                    session_id=session_id, timeout=8)
-        # buttons:按下位掩码(左键=1),部分站点依赖该字段
-        pressed = 1 if (button == "left" and kind == "mousePressed") else 0
+        if held is None:
+            held = kind != "mouseReleased"
         return await self.send("Input.dispatchMouseEvent",
-                               {"type": kind, "x": x, "y": y, "button": button,
-                                "buttons": pressed, "clickCount": click_count,
+                               {"type": kind, "x": x, "y": y,
+                                "button": button if held else "none",
+                                "buttons": 1 if (held and button == "left") else 0,
+                                "clickCount": click_count,
                                 "timestamp": time.time()},
                                session_id=session_id, timeout=8)
+
+    async def pointer_event(self, session_id: str, phase: str, x: int, y: int) -> dict:
+        """转发单个指针动作(down/move/up),用于把用户在画面里的拖动原样送到页面。
+
+        只做"忠实中继",不做任何轨迹生成或自动补间:滑动验证仍由用户本人完成。
+        """
+        x = max(0, int(x))
+        y = max(0, int(y))
+        if phase == "down":
+            self._pointer_held = True
+            return await self.mouse_event(session_id, "mousePressed", x, y, held=True)
+        if phase == "move":
+            return await self.mouse_event(session_id, "mouseMoved", x, y,
+                                          held=getattr(self, "_pointer_held", False))
+        if phase == "up":
+            held = getattr(self, "_pointer_held", False)
+            self._pointer_held = False
+            return await self.mouse_event(session_id, "mouseReleased", x, y, held=False,
+                                          click_count=1 if held else 0)
+        raise ValueError(f"未知指针阶段: {phase}")
+
+    async def drag(self, session_id: str, x1: int, y1: int, x2: int, y2: int,
+                   steps: int = 12, hold_ms: int = 18) -> dict:
+        """一次完整拖动:按下 → 逐步移动(按住状态) → 松开。
+
+        端点由用户给定,中间点只做线性插值以维持事件序列完整;
+        不模拟加速度/抖动等行为特征。
+        """
+        steps = max(3, min(int(steps), 60))
+        await self.pointer_event(session_id, "down", x1, y1)
+        for i in range(1, steps + 1):
+            t = i / steps
+            await self.pointer_event(session_id, "move",
+                                     int(x1 + (x2 - x1) * t), int(y1 + (y2 - y1) * t))
+            await asyncio.sleep(hold_ms / 1000)
+        await self.pointer_event(session_id, "up", x2, y2)
+        return {"ok": True, "steps": steps, "from": [x1, y1], "to": [x2, y2]}
 
     async def key_event(self, session_id: str, text: str) -> dict:
         """向当前聚焦输入框写入文本:优先 Input.insertText(一次完成),

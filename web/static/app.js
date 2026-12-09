@@ -1605,8 +1605,7 @@ function openScreenMirror() {
     <div class="mirror-bar">
       <input type="text" id="mirrorText" placeholder="输入文本(先点击页面输入框聚焦,再键入)"/>
       <button class="btn btn-primary btn-sm" id="mirrorType">键入</button>
-      <label class="micro" for="mirrorQuality" style="margin-left:auto">画质</label>
-      <select id="mirrorQuality" class="select-sm" style="min-width:92px">
+      <label class="micro" for="mirrorQuality" style="margin-left:auto">画质</label>      <select id="mirrorQuality" class="select-sm" style="min-width:92px">
         <option value="45">流畅</option>
         <option value="65" selected>标准</option>
         <option value="85">清晰</option>
@@ -1614,6 +1613,9 @@ function openScreenMirror() {
       <button class="btn btn-secondary btn-sm" id="mirrorUp" title="向上滚动" aria-label="向上滚动">↑</button>
       <button class="btn btn-secondary btn-sm" id="mirrorDown" title="向下滚动" aria-label="向下滚动">↓</button>
       <button class="btn btn-quiet btn-sm" id="mirrorStop">暂停画面</button>
+    </div>
+    <div class="micro" style="margin:8px 0 0">画面上可<b>直接按住拖动</b>(滑块验证、拖拽排序):你的鼠标动作被原样转发,拖动中帧率自动提高。系统不识别缺口、不生成拟人轨迹、不自动重试验证 —— 滑动验证由你本人完成。</div>
+    <div class="mirror-bar">
     </div>
     <p class="note" style="margin-top:8px">点击画面 = 真实点击远端页面(适合扫码/验证码/登录确认);每次操作记录在动作日志。截图约每 0.8 秒刷新。</p>
   `);
@@ -1648,21 +1650,69 @@ function openScreenMirror() {
     }
   };
   refresh();
-  _mirror.timer = setInterval(refresh, 800);
+  // 帧率自适应:空闲 900ms;指针按下期间 220ms(拖滑块必须有即时反馈,否则拖不动)
+  const loop = () => {
+    if (!_mirror) return;
+    const wait = _mirror.paused ? 1500 : (_mirror.dragging ? 220 : 900);
+    _mirror.timer = setTimeout(() => { Promise.resolve(refresh()).finally(loop); }, wait);
+  };
+  _mirror.timer = setTimeout(() => { Promise.resolve(refresh()).finally(loop); }, 400);
 
-  img.addEventListener("click", async (ev) => {
-    if (!_mirror || !_mirror.vp) return;
+  // 指针中继:把你在画面里的按下/移动/松开原样送到远端页面(滑动验证由你本人完成)
+  const toPage = (ev) => {
     const rect = img.getBoundingClientRect();
-    const scaleX = (_mirror.vp.w || rect.width) / rect.width;
-    const scaleY = (_mirror.vp.h || rect.height) / rect.height;
-    const x = Math.round((ev.clientX - rect.left) * scaleX);
-    const y = Math.round((ev.clientY - rect.top) * scaleY);
-    try {
-      await api("POST", "/browser/screen/click", { x, y });
-      toast(`已点击 (${x}, ${y})`);
-      setTimeout(refresh, 400);
-    } catch (e) { onErr(e); }
+    const sx = (_mirror.vp.w || rect.width) / rect.width;
+    const sy = (_mirror.vp.h || rect.height) / rect.height;
+    return { x: Math.round((ev.clientX - rect.left) * sx), y: Math.round((ev.clientY - rect.top) * sy) };
+  };
+  let downAt = null, moved = false, pending = null, sending = false;
+  img.style.touchAction = "none";
+  img.style.cursor = "crosshair";
+
+  const sendMove = (p) => {
+    pending = p;                      // 只发最新位置:避免慢网络下事件堆积
+    if (sending) return;
+    sending = true;
+    (async () => {
+      while (pending) {
+        const q = pending; pending = null;
+        try { await api("POST", "/browser/screen/pointer", { phase: "move", x: q.x, y: q.y }); }
+        catch { break; }
+      }
+      sending = false;
+    })();
+  };
+
+  img.addEventListener("pointerdown", async (ev) => {
+    if (!_mirror || !_mirror.vp) return;
+    ev.preventDefault();
+    try { img.setPointerCapture(ev.pointerId); } catch {}
+    const p = toPage(ev);
+    downAt = p; moved = false; _mirror.dragging = true;
+    try { await api("POST", "/browser/screen/pointer", { phase: "down", x: p.x, y: p.y }); }
+    catch (e) { onErr(e); _mirror.dragging = false; downAt = null; }
   });
+
+  img.addEventListener("pointermove", (ev) => {
+    if (!downAt || !_mirror) return;
+    const p = toPage(ev);
+    if (Math.abs(p.x - downAt.x) > 2 || Math.abs(p.y - downAt.y) > 2) moved = true;
+    if (moved) sendMove(p);
+  });
+
+  const endPointer = async (ev) => {
+    if (!downAt || !_mirror) return;
+    const p = toPage(ev);
+    const wasMoved = moved;
+    downAt = null; moved = false;
+    try { await api("POST", "/browser/screen/pointer", { phase: "up", x: p.x, y: p.y }); }
+    catch (e) { onErr(e); }
+    _mirror.dragging = false;
+    setTimeout(refresh, 120);
+    toast(wasMoved ? `已拖动到 (${p.x}, ${p.y})` : `已点击 (${p.x}, ${p.y})`);
+  };
+  img.addEventListener("pointerup", endPointer);
+  img.addEventListener("pointercancel", endPointer);
 
   const typeBtn = document.getElementById("mirrorType");
   typeBtn.onclick = async () => {
@@ -1696,7 +1746,7 @@ function openScreenMirror() {
 }
 
 function closeScreenMirror() {
-  if (_mirror) { clearInterval(_mirror.timer); _mirror = null; }
+  if (_mirror) { clearTimeout(_mirror.timer); _mirror = null; }
   closeModal();
 }
 window.browserStart = async function () {

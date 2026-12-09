@@ -75,6 +75,26 @@ Chrome 禁止 https 页面向任何 `http://` 地址发 fetch,**连 127.0.0.1 �
 - [x] 实测:粘贴弹窗识别 `后端开发工程师 / 南方云算科技有限公司 / 深圳市 / 22-32K/月`,入库渠道 `paste`;`looksLikeJobPage` 对普通文本返回 False(不误弹)
 
 
+### Q. CDP 滑动验证拖不动(2026-12-09)
+**根因(已用对照组证明)**:`Input.dispatchMouseEvent` 的 `mouseMoved` 事件此前**不存在**,
+且 `buttons` 位掩码只在 `mousePressed` 时给 1、移动时给 0 → 页面认为鼠标已松开,拖动必然无效。
+多数滑块/验证码实现会在 move 事件里校验 `e.buttons === 1`,所以这类控件完全拖不动。
+
+**修复**
+- [x] `mouse_event()` 支持 `mouseMoved`,并新增 `held` 参数:`buttons`/`button` 与按下状态一致
+- [x] 新增 `pointer_event(phase=down/move/up)`:单事件中继,连接时重置按下状态(不继承脏状态)
+- [x] 新增 `drag(x1,y1 → x2,y2, steps, hold_ms)`:按下 → 按住逐步移动 → 松开
+- [x] API:`POST /browser/screen/pointer`(实时拖动用)、`POST /browser/screen/drag`(一次完整拖动)
+- [x] 画面镜像改为**指针中继**:pointerdown/move/up 直接转发;移动事件"只发最新位置"避免慢网络下堆积
+- [x] 帧率自适应:空闲 900ms,指针按下期间 220ms(拖滑块必须有即时反馈,否则视觉上像没反应)
+- [x] 界面说明边界:只做忠实中继,**不识别缺口、不生成拟人轨迹、不自动重试验证** —— 滑动验证由用户本人完成
+- [x] 新增 `_verify_drag.py` 并纳入隔离运行器(现 6 套):严格滑块(要求 buttons===1)可拖、指针中继可拖、**对照组 buttons=0 时拖不动**(复现旧行为,证明根因)
+- [x] 本地与 VM 端点实测:pointer down/move/up 与 drag 均 200,动作日志记录 `screen.drag`/`screen.pointer.*`
+
+**诚实预期**:即便拖动通了,BOSS/智联这类站点的风控仍可能因无头/CDP 特征拒绝通过。
+真正稳的路径仍是「复制 → Ctrl+V 粘贴采集」或「同步公开岗位」。
+
+
 ## 待做
 
 ### M. AI 接入(代码就绪,等真实 Key)

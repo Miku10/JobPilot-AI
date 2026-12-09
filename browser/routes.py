@@ -342,6 +342,58 @@ def register(app, user_id_from_request, manager):
         _log_action("screen.scroll", {"dy": dy}, True)
         return {"ok": True}
 
+    @app.post("/api/v1/browser/screen/drag")
+    async def browser_screen_drag(request: Request, payload: dict):
+        """一次完整拖动(按下→按住移动→松开)。
+
+        用途:页面内滑块、拖拽排序等需要按住移动的控制。
+        边界:只中继用户给定的起止坐标;不识别缺口、不生成拟人轨迹、不自动重试验证。
+        滑动验证仍应由用户本人在画面中完成。
+        """
+        uid = user_id_from_request(request)
+        try:
+            x1, y1 = int(payload.get("x1", 0)), int(payload.get("y1", 0))
+            x2, y2 = int(payload.get("x2", 0)), int(payload.get("y2", 0))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "坐标必须为整数")
+        for v in (x1, y1, x2, y2):
+            if not (0 <= v <= 20000):
+                raise HTTPException(400, "坐标非法")
+        s, session_id, page = await _page_session(check_guard=False)
+        try:
+            r = await s.cdp.drag(session_id, x1, y1, x2, y2,
+                                 steps=int(payload.get("steps", 14)),
+                                 hold_ms=int(payload.get("hold_ms", 18)))
+        except (ValueError, TimeoutError, ConnectionError) as e:
+            _log_action("screen.drag", {"from": [x1, y1], "to": [x2, y2]}, False, str(e))
+            raise HTTPException(502, f"拖动失败: {e}")
+        _log_action("screen.drag", {"from": f"{x1},{y1}", "to": f"{x2},{y2}",
+                                    "page": page.get("url")}, True)
+        audit.log_action(uid, "browser.screen.drag", "browser_profile", s.profile_id,
+                         detail=f"({x1},{y1})->({x2},{y2})", actor="user")
+        return {"ok": True, **r}
+
+    @app.post("/api/v1/browser/screen/pointer")
+    async def browser_screen_pointer(request: Request, payload: dict):
+        """指针事件中继(down/move/up),供画面内实时拖动使用。
+
+        前端在 pointerdown/move/up 上直接调用,等价于把鼠标接进远端页面。
+        """
+        phase = (payload.get("phase") or "").strip()
+        if phase not in ("down", "move", "up"):
+            raise HTTPException(400, "phase 必须是 down/move/up")
+        x, y = int(payload.get("x", 0)), int(payload.get("y", 0))
+        if not (0 <= x <= 20000 and 0 <= y <= 20000):
+            raise HTTPException(400, "坐标非法")
+        s, session_id, _ = await _page_session(check_guard=False)
+        try:
+            await s.cdp.pointer_event(session_id, phase, x, y)
+        except (ValueError, TimeoutError, ConnectionError) as e:
+            raise HTTPException(502, f"指针事件失败: {e}")
+        if phase in ("down", "up"):
+            _log_action(f"screen.pointer.{phase}", {"x": x, "y": y}, True)
+        return {"ok": True}
+
     @app.post("/api/v1/browser/screen/type")
     async def browser_screen_type(request: Request, payload: dict):
         """向画面当前聚焦输入框写入文本(真实键盘事件,支持中文)。"""
