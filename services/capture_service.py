@@ -107,25 +107,45 @@ def _guess_city(text: str) -> str | None:
 
 
 def _guess_company(text: str, page_title: str) -> str:
-    """公司信息块:优先标签后的值,其次公司名形态匹配,最后用页面标题兜底。"""
-    m = re.search(r"(?:公司全称|企业名称|公司名称|单位)[:：]\s*([^\n]{2,40})", text or "")
+    """公司信息块:优先标签后的值,其次公司名形态匹配,最后用页面标题兜底。
+
+    注意裁掉融资状态/规模等尾巴(如「深芯科技有限公司 已上市 500-999人」)。
+    """
+    m = re.search(r"(?:公司全称|企业名称|公司名称|单位)[:：]\s*([^\n]{2,60})", text or "")
     if m:
-        return m.group(1).strip()
-    m = re.search(r"公司信息\s*\n\s*([^\n]{2,40})", text or "")
+        return _trim_company(m.group(1))
+    m = re.search(r"公司信息\s*\n\s*([^\n]{2,60})", text or "")
     if m:
-        cand = re.split(r"[·|]", m.group(1))[0].strip()
+        cand = _trim_company(m.group(1))
         if cand:
             return cand
     m = _COMPANY_RE.search(text or "")
     if m:
-        return m.group(1).strip()
+        return _trim_company(m.group(1))
     pt = page_title or ""
     for sep in ("-", "|", "_", "·", "—"):
         if sep in pt:
             tail = pt.split(sep, 1)[1].strip()
             if 2 <= len(tail) <= 40 and not re.search(r"招聘|求职|人才|Job|职位", tail):
-                return tail
+                return _trim_company(tail)
     return ""
+
+
+# 融资状态/规模/行业等尾巴,出现在公司名后面时截断
+_COMPANY_TAIL_RE = re.compile(
+    r"(?:已上市|未上市|不需要融资|天使轮|A轮|B轮|C轮|D轮及以上|上市公司|"
+    r"\d{1,4}[-–]\d{1,4}人|\d{1,3}人以上|少于\d{1,3}人|"
+    r"[^\s]{2,12}(?:行业|领域)(?:·.+)?).*")
+
+
+def _trim_company(raw: str) -> str:
+    s = re.sub(r"\s+", " ", (raw or "").strip())
+    if not s:
+        return ""
+    s = _COMPANY_TAIL_RE.sub("", s).strip()
+    # 仍残留分隔符时取第一段
+    s = re.split(r"[·|/]", s)[0].strip()
+    return s[:60]
 
 
 def extract_fields(text: str, page_title: str, page_url: str) -> dict:
@@ -197,24 +217,72 @@ def _normalize_city_from_text(city: str | None, text: str, page_url: str) -> str
     return None
 
 
+def preview_fields(text: str, page_title: str = "", page_url: str = "") -> dict:
+    """只解析不入库:供采集器预览,用户可修改后再保存。"""
+    clean = _clean_text(text)
+    if len(clean) < 20:
+        raise ValueError("页面正文过短,无法识别岗位信息(请在岗位详情页全选复制)")
+    fields = extract_fields(clean, page_title, page_url)
+    host = urlparse(page_url).hostname if page_url else ""
+    source_code, source_name, norm_host = platform_for_host(host) if host else ("manual", "用户粘贴采集", "")
+    return {
+        "ok": True,
+        "title": fields["title"],
+        "company_name": fields["company_name"],
+        "city": fields["city"],
+        "career_track": fields["career_track"],
+        "salary": fields["salary"],
+        "salary_display": fields["salary"].get("display"),
+        "description_text": fields["description_text"],
+        "blue_collar_terms": fields.get("blue_collar_terms"),
+        "source_code": source_code,
+        "source_name": source_name,
+        "capture_host": norm_host,
+        "page_url": page_url or None,
+        "text_length": len(clean),
+        "confidence_notes": _confidence_notes(fields),
+    }
+
+
+def _confidence_notes(fields: dict) -> list[str]:
+    """指出哪些字段没识别出来,提示用户补填(而不是假装完整)。"""
+    notes = []
+    if not fields.get("company_name"):
+        notes.append("未识别到公司名,建议补填")
+    if not fields.get("city"):
+        notes.append("未识别到城市,建议补填")
+    if not fields.get("salary", {}).get("min"):
+        notes.append("未识别到薪资,将显示为面议")
+    if fields.get("career_track") in (None, "unknown"):
+        notes.append("职业类型未识别,按白领处理,可修改")
+    return notes
+
+
 def capture_job(user_id: str, payload: dict) -> dict:
-    """书签采集入口。payload: {token, page_url, page_title, text, attested}"""
+    """书签/采集器入口。payload: {token, page_url, page_title, text, attested, channel, overrides}"""
     if not payload.get("attested"):
-        raise ValueError("缺少用户确认(attested):需由用户主动点击书签采集当前页面")
+        raise ValueError("缺少用户确认(attested):需由用户主动提交当前页面内容")
+    channel = payload.get("channel") if payload.get("channel") in (
+        "bookmarklet", "paste", "field_form") else "bookmarklet"
+    overrides = payload.get("overrides") or {}
     page_url = (payload.get("page_url") or "").strip()
-    if not page_url:
+    if page_url:
+        try:
+            page_url = sanitizer.validate_source_url(page_url)
+        except ValueError as e:
+            raise ValueError(f"POLICY_BLOCKED: {e}")
+    elif channel == "bookmarklet":
         raise ValueError("缺少页面地址")
-    try:
-        page_url = sanitizer.validate_source_url(page_url)
-    except ValueError as e:
-        raise ValueError(f"POLICY_BLOCKED: {e}")
 
     raw_text = _clean_text(payload.get("text") or "")
     if len(raw_text) < 20:
-        raise ValueError("页面正文过短,无法识别岗位信息(请在岗位详情页点击书签)")
+        raise ValueError("页面正文过短,无法识别岗位信息(请在岗位详情页全选复制,或在书签采集后重试)")
 
-    host = urlparse(page_url).hostname or ""
-    source_code, source_name, norm_host = platform_for_host(host)
+    host = urlparse(page_url).hostname or "" if page_url else ""
+    if host:
+        source_code, source_name, norm_host = platform_for_host(host)
+    else:
+        source_code, source_name, norm_host = "manual", "用户粘贴采集", ""
     conn = database.get_conn()
     src = conn.execute("SELECT id FROM sources WHERE code=?", (source_code,)).fetchone()
     if not src:
@@ -222,6 +290,18 @@ def capture_job(user_id: str, payload: dict) -> dict:
     source_id = src["id"]
 
     fields = extract_fields(raw_text, payload.get("page_title") or "", page_url)
+    # 用户在预览里改过的字段优先(解析不准时不必放弃这条数据)
+    for key in ("title", "company_name", "city", "career_track"):
+        val = overrides.get(key)
+        if isinstance(val, str) and val.strip():
+            fields[key] = val.strip()
+    if isinstance(overrides.get("description_text"), str) and overrides["description_text"].strip():
+        fields["description_text"] = overrides["description_text"].strip()
+    if isinstance(overrides.get("salary_text"), str) and overrides["salary_text"].strip():
+        fields["salary"] = job_service.parse_salary_text(overrides["salary_text"])
+    if fields["career_track"] in (None, "", "unknown"):
+        fields["career_track"] = "white_collar"
+
     now = database.utcnow()
     dedupe = _dedupe(fields["company_name"], fields["title"], fields["city"],
                     fields["salary"].get("period") or "negotiable")
@@ -231,9 +311,10 @@ def capture_job(user_id: str, payload: dict) -> dict:
                         (dedupe,)).fetchone()
         if dup:
             tx.execute("UPDATE jobs SET last_seen_at=?, last_verified_at=?, updated_at=?,"
-                       " description_text=?, source_url=?, capture_channel='bookmarklet', capture_host=?"
+                       " description_text=?, source_url=?, capture_channel=?, capture_host=?"
                        " WHERE id=?",
-                       (now, now, now, fields["description_text"], page_url, norm_host, dup["id"]))
+                       (now, now, now, fields["description_text"], page_url or None,
+                        channel, norm_host or None, dup["id"]))
             job_id, status = dup["id"], "updated"
         else:
             job_id = sanitizer.new_id()
@@ -245,8 +326,8 @@ def capture_job(user_id: str, payload: dict) -> dict:
                 " content_hash, dedupe_key, is_demo, status, created_at, updated_at)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
-                    job_id, user_id, source_id, None, page_url, "manual_import",
-                    "bookmarklet", norm_host,
+                    job_id, user_id, source_id, None, page_url or None, "manual_import",
+                    channel, norm_host or None,
                     fields["title"], fields["company_name"], fields["career_track"], None,
                     json.dumps({"city": fields["city"]}, ensure_ascii=False),
                     json.dumps(fields["salary"], ensure_ascii=False), "{}",
@@ -312,7 +393,7 @@ def capture_history(user_id: str, limit: int = 20) -> list[dict]:
 # --------------------------------------------------------------- 书签生成
 _BOOKMARKLET_JS = r"""javascript:(function(){
   var TOKEN = "__TOKEN__";
-  var PORT = __PORT__;
+  var ENDPOINT = "__ENDPOINT__";
   function pickText(){
     var sel = ['article','main','.job-detail','.job-description','.job-sec','#job-detail',
                '.position-detail','.job-info','.content'];
@@ -322,15 +403,33 @@ _BOOKMARKLET_JS = r"""javascript:(function(){
     }
     return document.body ? document.body.innerText : '';
   }
+  function fallback(txt){
+    // 连不上服务(地址不对/服务未启动/浏览器拦截本地网络访问)时的降级:
+    // 把正文放进剪贴板,引导用户改用无需安装的「采集器」粘贴。
+    var copied = false;
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = txt;
+      ta.style.position = 'fixed'; ta.style.left = '-9999px';
+      document.body.appendChild(ta); ta.focus(); ta.select();
+      copied = document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch (e) { copied = false; }
+    alert('无法连接 JobPilot 服务:\n' + ENDPOINT + '\n\n'
+      + (copied ? '页面文字已复制到剪贴板。\n'
+                 + '请回到 JobPilot「数据连接 → 采集器」粘贴,无需装书签。'
+                : '复制失败。请改用 JobPilot「数据连接 → 采集器」粘贴页面文字。'));
+  }
   var txt = (pickText()||'')
       .replace(/[ \t\u3000]+/g,' ')
       .replace(/\n{3,}/g,'\n\n')
       .slice(0, 20000);
   if (txt.length < 20) { alert('页面正文太短,请在岗位详情页点击本书签'); return; }
-  var ok = confirm('把当前页面可见内容交给本机 JobPilot?\n\n'
+  var ok = confirm('把当前页面可见内容交给 JobPilot?\n\n'
+      + '服务地址: ' + ENDPOINT + '\n'
       + '站点: ' + location.hostname + '\n'
       + '标题: ' + (document.title||'').slice(0,40) + '\n\n'
-      + '只上传页面文字;不读取、不上传 Cookie、登录状态或浏览器存储。');
+      + '只发送页面文字;不读取、不上传 Cookie、登录状态或浏览器存储。');
   if (!ok) return;
   var body = JSON.stringify({
     token: TOKEN,
@@ -339,10 +438,11 @@ _BOOKMARKLET_JS = r"""javascript:(function(){
     text: txt,
     attested: true
   });
-  fetch('http://127.0.0.1:' + PORT + '/api/v1/capture', {
+  fetch(ENDPOINT, {
     method: 'POST',
     headers: {'Content-Type': 'text/plain;charset=UTF-8'},
     credentials: 'omit',
+    mode: 'cors',
     body: body
   }).then(function(r){
     return r.text().then(function(t){
@@ -353,24 +453,30 @@ _BOOKMARKLET_JS = r"""javascript:(function(){
     var d = (x.data && x.data.detail) ? x.data.detail : x.data;
     if (x.status === 200 && d && d.ok) {
       var line = [d.title, d.company_name, d.city, d.salary_display].filter(Boolean).join(' · ');
-      alert('已采集到本机岗位库\n\n' + line + '\n来源: ' + (d.source_name||'') +
+      alert('已采集到岗位库\n\n' + line + '\n来源: ' + (d.source_name||'') +
             (d.status === 'updated' ? '\n(该岗位已存在,已更新采集时间)' : '') +
-            (d.matched_queued ? '\n已排队进行匹配' : '\n请先创建求职画像'));
+            (d.matched_queued ? '\n已排队进行匹配' : '\n提示:还没有求职画像,匹配未触发'));
+    } else if (x.status === 401) {
+      alert('采集令牌无效(服务可能重装或令牌已重置)。\n'
+        + '请回到 JobPilot「数据连接」页重新拖书签,或直接使用「采集器」。');
     } else {
       alert('采集失败 (' + x.status + '): ' + ((d && d.message) || JSON.stringify(d)));
     }
-  }).catch(function(e){
-    alert('无法连接本机 JobPilot,请确认服务已启动:\n' + e);
+  }).catch(function(){
+    fallback(txt);
   });
 })()"""
 
 
-def bookmarklet_js(app_port: int, token: str) -> str:
+def bookmarklet_js(app_origin: str, token: str) -> str:
     """生成可拖到书签栏的采集书签。
 
-    模板里已带引号,这里只注入转义后的裸值,避免出现双重引号。
+    端点使用服务实际对外地址(不写死 127.0.0.1):
+    从 VM 或局域网访问时书签指向同一地址,避免"点了没反应"。
     """
     safe_token = str(token).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    endpoint = str(app_origin).rstrip("/") + "/api/v1/capture"
+    safe_endpoint = endpoint.replace("\\", "\\\\").replace('"', '\\"')
     return (_BOOKMARKLET_JS
             .replace("__TOKEN__", safe_token)
-            .replace("__PORT__", str(int(app_port))))
+            .replace("__ENDPOINT__", safe_endpoint))

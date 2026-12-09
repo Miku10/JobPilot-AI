@@ -1105,7 +1105,7 @@ async function renderSources() {
   loadCaptureCard();
 }
 
-/** 书签采集卡片:可拖拽书签、令牌、支持站点、使用说明与采集记录 */
+/** 采集卡片:采集器(无需安装)+ 书签三种装法 + 站点与采集记录 */
 async function loadCaptureCard() {
   const box = document.getElementById("captureCardBody");
   if (!box) return;
@@ -1115,25 +1115,63 @@ async function loadCaptureCard() {
       api("GET", "/capture/history?limit=8").catch(() => []),
     ]);
     box.innerHTML = `
-      <div class="row-actions" style="align-items:flex-start;gap:var(--s4)">
-        <div style="flex:1;min-width:240px">
-          <div class="micro" style="margin-bottom:6px">① 把下面这个链接**拖到浏览器书签栏**(或新建书签后粘贴网址)</div>
-          <a id="captureBookmark" href="${esc(info.bookmarklet)}"
-             style="display:inline-flex;align-items:center;gap:8px;min-height:34px;padding:0 14px;
-                    border-radius:10px;background:var(--accent);color:#fff;font-weight:750;font-size:12.5px;
-                    text-decoration:none;box-shadow:var(--shadow-1)">✦ JobPilot 采集此页</a>
-          <div class="micro" style="margin-top:8px">书签代码 ${info.bookmarklet_length} 字符 ·
-            <button class="text-link" id="copyBookmark">复制书签代码</button></div>
+      <div class="tabs" role="tablist" style="margin-bottom:var(--s4)">
+        <button class="tab active" data-ctab="collector">采集器(推荐)</button>
+        <button class="tab" data-ctab="drag">拖拽书签</button>
+        <button class="tab" data-ctab="manual">手动建书签</button>
+      </div>
+
+      <div class="cap-pane" id="paneCollector">
+        <div class="notice-box"><strong>不用装任何东西。</strong>在招聘网站岗位详情页按 <b>Ctrl+A</b> 全选、<b>Ctrl+C</b> 复制,粘贴到下面即可;识别结果可以逐字段修改后再入库。</div>
+        <div class="field"><label for="capText">页面正文 *</label>
+          <textarea id="capText" placeholder="把岗位页面内容粘贴到这里(整页复制也没关系,系统只取岗位相关部分)" style="min-height:130px"></textarea></div>
+        <div class="field"><label for="capUrl">页面地址(可选,用于识别来源站点)</label>
+          <input type="text" id="capUrl" placeholder="https://www.zhipin.com/job_detail/....html"/></div>
+        <div class="row-actions">
+          <button class="btn btn-primary btn-sm" id="capPreview">解析预览</button>
+          <button class="btn btn-secondary btn-sm" id="capClear">清空</button>
+          <span class="micro" style="margin-left:auto">服务地址:${esc(info.app_origin)}</span>
         </div>
-        <div style="flex:1;min-width:240px">
-          <div class="micro" style="margin-bottom:6px">② 使用方式</div>
-          <ol class="note" style="margin:0;padding-left:18px;line-height:1.9">
-            <li>在你自己已登录的浏览器里打开岗位详情页</li>
-            <li>点击书签「JobPilot 采集此页」并确认</li>
-            <li>岗位自动进入本机岗位库并触发匹配</li>
-          </ol>
-          <div class="micro" style="margin:10px 0 6px">③ 本机令牌(书签内置,请勿外传)</div>
-          <div class="code-box" style="max-height:none;padding:8px 10px;font-size:11px;word-break:break-all">${esc(info.token)}</div>
+        <div id="capPreviewBox" style="margin-top:var(--s4)"></div>
+      </div>
+
+      <div class="cap-pane" id="paneDrag" hidden>
+        <div class="row-actions" style="align-items:flex-start;gap:var(--s5)">
+          <div style="flex:1;min-width:240px">
+            <div class="micro" style="margin-bottom:8px">第 1 步:按 <b>Ctrl+Shift+B</b> 显示浏览器书签栏</div>
+            <div class="micro" style="margin-bottom:8px">第 2 步:把下面这个按钮<b>拖</b>到书签栏(不要复制网址,Chrome 会抹掉 javascript: 前缀)</div>
+            <a id="captureBookmark" href="${esc(info.bookmarklet)}" draggable="true"
+               style="display:inline-flex;align-items:center;gap:8px;min-height:36px;padding:0 16px;
+                      border-radius:10px;background:var(--accent);color:#fff;font-weight:750;font-size:13px;
+                      text-decoration:none;box-shadow:var(--shadow-2);cursor:grab">✦ JobPilot 采集此页</a>
+            <div class="micro" style="margin-top:10px">第 3 步:在岗位详情页点它 → 确认 → 自动入库并匹配</div>
+            <div class="micro" style="margin-top:6px">书签代码 ${info.bookmarklet_length} 字符 ·
+              <button class="text-link" id="copyBookmark">复制书签代码</button></div>
+          </div>
+          <div style="flex:1;min-width:240px">
+            <div class="callout"><strong>书签指向:${esc(info.endpoint)}</strong>
+              <div class="micro" style="margin-top:4px">${esc(info.bookmarklet_note)}</div></div>
+            <div class="block-title">连不上时怎么办</div>
+            <div class="point-list">
+              <div class="point"><span class="mark">!</span><span>点书签后弹"无法连接":说明服务没启动或地址变了。文字会自动复制到剪贴板,改用<b>采集器</b>粘贴即可。</span></div>
+              <div class="point"><span class="mark">!</span><span>提示令牌无效:回到本页重新拖一次书签。</span></div>
+              <div class="point"><span class="mark">!</span><span>浏览器拦截本地网络访问(部分 Chrome 版本):同样改用<b>采集器</b>。</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="cap-pane" id="paneManual" hidden>
+        <div class="notice-box">Chrome 粘贴 <code>javascript:</code> 开头的网址时会自动去掉前缀,所以必须<b>手动补回</b>,否则书签点了没反应。</div>
+        <ol class="note" style="margin:0;padding-left:20px;line-height:2">
+          <li>书签栏右键 → <b>添加网页</b>,名称填「JobPilot 采集」</li>
+          <li>点下方「复制书签代码」,粘贴到「网址/URL」栏</li>
+          <li>在粘贴内容的<b>最前面手动补上</b> <code>javascript:</code>(必须以此开头)</li>
+          <li>保存,然后在岗位详情页点击该书签</li>
+        </ol>
+        <div class="row-actions" style="margin-top:var(--s4)">
+          <button class="btn btn-primary btn-sm" id="copyBookmark2">复制书签代码</button>
+          <span class="micro">代码长度 ${info.bookmarklet_length} 字符,需以 javascript: 开头</span>
         </div>
       </div>
 
@@ -1158,21 +1196,119 @@ async function loadCaptureCard() {
       ${history.length ? `<div class="point-list">${history.map((h) => `
         <div class="point"><span class="mark">↧</span>
           <span><b>${esc(h.title)}</b> · ${esc(h.company_name || "—")} · ${esc(h.source_name)}
-            <div class="micro" style="margin-top:2px">${esc(h.capture_host || "")} · ${fmtTime(h.last_seen_at)} ·
-              <a class="text-link" href="${esc(h.source_url || "#")}" target="_blank" rel="noopener noreferrer">原页面</a>
+            <div class="micro" style="margin-top:2px">${esc(h.capture_host || "本机粘贴")} · ${fmtTime(h.last_seen_at)} ·
+              ${h.source_url ? `<a class="text-link" href="${esc(h.source_url)}" target="_blank" rel="noopener noreferrer">原页面</a>` : ""}
               <button class="text-link" onclick="openJobDetail('${h.id}')">查看岗位</button></div>
           </span></div>`).join("")}</div>`
-        : '<div class="empty-state" style="padding:18px 12px">还没有采集记录。在招聘页面点一次书签即可。</div>'}`;
+        : '<div class="empty-state" style="padding:18px 12px">还没有采集记录。用上方「采集器」粘贴一次即可。</div>'}`;
 
-    const copy = document.getElementById("copyBookmark");
-    if (copy) copy.onclick = async () => {
+    // 标签页切换
+    box.querySelectorAll("[data-ctab]").forEach((btn) => {
+      btn.onclick = () => {
+        box.querySelectorAll("[data-ctab]").forEach((b) => b.classList.toggle("active", b === btn));
+        ["Collector", "Drag", "Manual"].forEach((k) => {
+          const el = document.getElementById("pane" + k);
+          if (el) el.hidden = el.id !== "pane" + btn.dataset.ctab.charAt(0).toUpperCase() + btn.dataset.ctab.slice(1);
+        });
+      };
+    });
+
+    const doCopy = async () => {
       try {
         await navigator.clipboard.writeText(info.bookmarklet);
-        toast("书签代码已复制,可粘贴到新书签的网址栏");
-      } catch { toast("复制失败,请手动选中令牌旁的代码"); }
+        toast("已复制。粘到书签网址栏后,记得手动补上 javascript: 前缀");
+      } catch { toast("复制失败,请改用「采集器」粘贴"); }
     };
+    ["copyBookmark", "copyBookmark2"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.onclick = doCopy;
+    });
+
+    document.getElementById("capClear").onclick = () => {
+      document.getElementById("capText").value = "";
+      document.getElementById("capUrl").value = "";
+      document.getElementById("capPreviewBox").innerHTML = "";
+    };
+    document.getElementById("capPreview").onclick = () => capturePreview(info.token);
   } catch (e) {
     box.innerHTML = `<div class="empty-state">采集信息加载失败:${esc(e.message)}</div>`;
+  }
+}
+
+/** 采集器:解析预览 -> 可编辑字段 -> 确认入库 */
+async function capturePreview(token) {
+  const out = document.getElementById("capPreviewBox");
+  const text = document.getElementById("capText").value;
+  const url = document.getElementById("capUrl").value.trim();
+  if (text.trim().length < 20) { toast("内容太短,请复制岗位页面正文"); return; }
+  out.innerHTML = '<div class="empty-state" style="padding:16px">解析中…</div>';
+  try {
+    const p = await api("POST", "/capture/preview", { token, text, page_url: url });
+    const noteList = (p.confidence_notes || []);
+    out.innerHTML = `
+      <div class="panel-head"><h3>识别结果(可修改)</h3><span class="micro">${p.text_length} 字符 · ${esc(p.source_name)}</span></div>
+      ${noteList.length ? `<div class="callout warn" style="margin-bottom:var(--s3)">
+          <strong>${noteList.length} 项需要确认</strong>
+          <div class="micro" style="margin-top:4px">${noteList.map(esc).join(" · ")}</div></div>` : ""}
+      <div class="field-grid">
+        <div class="field"><label for="cfTitle">岗位名称 *</label><input type="text" id="cfTitle" value="${esc(p.title)}"/></div>
+        <div class="field"><label for="cfCompany">公司</label><input type="text" id="cfCompany" value="${esc(p.company_name || "")}"/></div>
+        <div class="field"><label for="cfCity">城市</label><input type="text" id="cfCity" value="${esc(p.city || "")}"/></div>
+        <div class="field"><label for="cfSalary">薪资(如 25-35K 或 400-500元/天)</label>
+          <input type="text" id="cfSalary" value="${esc(p.salary_display || "")}"/></div>
+        <div class="field" style="grid-column:span 2"><label for="cfTrack">职业类型</label>
+          <select id="cfTrack">
+            <option value="white_collar" ${p.career_track !== "blue_collar" ? "selected" : ""}>白领 / 专业型</option>
+            <option value="blue_collar" ${p.career_track === "blue_collar" ? "selected" : ""}>蓝领 / 技能型</option>
+          </select></div>
+        <div class="field" style="grid-column:span 4"><label for="cfDesc">岗位正文(可删掉无关内容)</label>
+          <textarea id="cfDesc" style="min-height:110px">${esc(p.description_text)}</textarea></div>
+      </div>
+      <label class="checkline" style="display:flex;margin:var(--s3) 0">
+        <input type="checkbox" id="cfAttest" checked/> 我确认以上内容是我本人主动获取并有权处理,仅用于个人求职辅助
+      </label>
+      <div class="row-actions">
+        <button class="btn btn-primary btn-sm" id="cfSave">确认入库</button>
+        <button class="btn btn-secondary btn-sm" id="cfCancel">放弃</button>
+        <span class="micro" style="margin-left:auto">来源:${esc(p.capture_host || "本机粘贴")} · 平台许可待确认</span>
+      </div>`;
+    document.getElementById("cfCancel").onclick = () => { out.innerHTML = ""; };
+    document.getElementById("cfSave").onclick = async () => {
+      const btn = document.getElementById("cfSave");
+      btn.disabled = true; btn.textContent = "入库中…";
+      try {
+        const r = await api("POST", "/capture", {
+          token,
+          page_url: url || undefined,
+          page_title: "",
+          text,
+          attested: document.getElementById("cfAttest").checked,
+          channel: "paste",
+          overrides: {
+            title: document.getElementById("cfTitle").value,
+            company_name: document.getElementById("cfCompany").value,
+            city: document.getElementById("cfCity").value,
+            career_track: document.getElementById("cfTrack").value,
+            salary_text: document.getElementById("cfSalary").value,
+            description_text: document.getElementById("cfDesc").value,
+          },
+        });
+        out.innerHTML = `<div class="callout ok"><strong class="text-ok">已入库${r.status === "updated" ? "(已存在,更新)" : ""}</strong>
+          <div class="micro" style="margin-top:4px">${esc(r.title)} · ${esc(r.company_name || "—")} · ${esc(r.city || "—")} · ${esc(r.salary_display || "面议")} · ${esc(r.source_name)}</div>
+          <div class="micro">${esc(r.note)}</div>
+          <div class="row-actions" style="margin-top:8px">
+            <button class="btn btn-primary btn-sm" onclick="renderPage('jobs')">去岗位发现</button>
+            <button class="btn btn-secondary btn-sm" onclick="loadCaptureCard()">继续采集</button>
+          </div></div>`;
+        toast("已入库并排队匹配");
+      } catch (e) {
+        toast(e.message);
+        btn.disabled = false; btn.textContent = "确认入库";
+      }
+    };
+  } catch (e) {
+    out.innerHTML = `<div class="callout danger"><strong class="text-danger">解析失败</strong>
+      <div class="micro" style="margin-top:4px">${esc(e.message)}</div></div>`;
   }
 }
 

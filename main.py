@@ -755,6 +755,10 @@ async def api_capture(request: Request):
         "page_title": payload.get("page_title"),
         "text": payload.get("text"),
         "attested": payload.get("attested"),
+        # 渠道与用户修正:同样受令牌保护,只接受约定形状
+        "channel": payload.get("channel") if payload.get("channel") in (
+            "bookmarklet", "paste", "field_form") else "bookmarklet",
+        "overrides": _sanitize_overrides(payload.get("overrides")),
     }
     if not secrets.compare_digest(str(allowed.get("token") or ""),
                                   config.get_or_create_capture_token()):
@@ -762,7 +766,8 @@ async def api_capture(request: Request):
                          detail="invalid token", actor="external-page")
         return JSONResponse(status_code=401,
                             content={"error_code": "INVALID_TOKEN",
-                                     "message": "采集令牌无效:请在 JobPilot 数据连接页重新生成书签"},
+                                     "message": "采集令牌无效:请在 JobPilot 数据连接页重新拖书签,"
+                                                "或改用「采集器」粘贴页面文字"},
                             headers=_CAPTURE_CORS)
     try:
         result = capture_service.capture_job(uid, allowed)
@@ -775,13 +780,54 @@ async def api_capture(request: Request):
     return JSONResponse(content=result, headers=_CAPTURE_CORS)
 
 
+def _sanitize_overrides(raw) -> dict:
+    """只保留约定字段与长度上限,避免把任意结构写进岗位记录。"""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for key, limit in (("title", 120), ("company_name", 120), ("city", 40),
+                       ("career_track", 16), ("salary_text", 60), ("description_text", 6000)):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            out[key] = val.strip()[:limit]
+    return out
+
+
+@app.post("/api/v1/capture/preview")
+async def api_capture_preview(request: Request):
+    """采集器预览:解析正文并返回可编辑字段,不写入数据库。"""
+    raw = await request.body()
+    if len(raw) > 400_000:
+        return _err(413, "PAYLOAD_TOO_LARGE", "内容过大,仅支持单个页面正文")
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+    except json.JSONDecodeError:
+        return _err(400, "BAD_PAYLOAD", "请求体不是合法 JSON")
+    if not secrets.compare_digest(str(payload.get("token") or ""),
+                                  config.get_or_create_capture_token()):
+        return _err(401, "INVALID_TOKEN", "采集令牌无效,请刷新页面重试")
+    try:
+        return capture_service.preview_fields(
+            payload.get("text") or "",
+            payload.get("page_title") or "",
+            payload.get("page_url") or "",
+        )
+    except ValueError as e:
+        raise _http(e)
+
+
 @app.get("/api/v1/capture/info")
-def api_capture_info():
-    """书签安装信息:令牌、书签代码、支持站点与合规说明。"""
+def api_capture_info(request: Request):
+    """书签安装信息:令牌、书签代码、支持站点与合规说明。
+
+    书签端点取自**当前请求的 Host**,因此从 VM/局域网访问时书签指向同一地址。
+    """
+    app_origin = str(request.base_url).rstrip("/")
     token = config.get_or_create_capture_token()
-    js = capture_service.bookmarklet_js(config.PORT, token)
+    js = capture_service.bookmarklet_js(app_origin, token)
     return {
-        "app_origin": f"http://127.0.0.1:{config.PORT}",
+        "app_origin": app_origin,
+        "endpoint": f"{app_origin}/api/v1/capture",
         "token": token,
         "bookmarklet": js,
         "bookmarklet_length": len(js),
@@ -797,11 +843,43 @@ def api_capture_info():
         ],
         "policy": {
             "cookie": "不读取、不上传、不保存 Cookie/LocalStorage/SessionStorage/请求头;"
-                      "书签向 127.0.0.1 发请求时浏览器不会附带平台会话",
+                      "书签只向 JobPilot 服务地址发请求,浏览器不会附带招聘平台的会话凭证",
             "scope": "仅采集用户当前正在查看的单个页面可见文字;不做批量抓取、不遍历接口、不绕过验证码与风控",
-            "trigger": "由用户本人点击书签并确认后才发送",
+            "trigger": "由用户本人点击书签(或粘贴文本)并确认后才提交",
             "usage": "仅用于个人求职辅助,不再分发",
         },
+        "install_methods": [
+            {
+                "id": "collector",
+                "title": "采集器(推荐,无需安装)",
+                "steps": [
+                    "在招聘网站岗位详情页按 Ctrl+A 全选、Ctrl+C 复制",
+                    "回到本页「采集器」,把内容粘贴进文本框(可顺带填页面地址)",
+                    "点「解析预览」,系统带出岗位名/公司/城市/薪资等字段",
+                    "对识别不准的字段直接改,再点「确认入库」",
+                ],
+            },
+            {
+                "id": "drag",
+                "title": "拖拽书签(一次安装,以后一键)",
+                "steps": [
+                    "先显示浏览器书签栏:按 Ctrl+Shift+B",
+                    "把上方蓝色「JobPilot 采集此页」按钮**拖**到书签栏",
+                    "在岗位详情页点它,确认后自动入库",
+                ],
+            },
+            {
+                "id": "manual_bookmark",
+                "title": "手动新建书签(Chrome 会抹掉 javascript: 前缀,注意补回)",
+                "steps": [
+                    "书签栏右键 → 添加网页,名称随便填(如 JobPilot 采集)",
+                    "点「复制书签代码」,粘贴到「网址/URL」栏",
+                    "Chrome 会自动删掉开头的 javascript:,请手动补上,使网址以 javascript:(function(){ 开头",
+                    "保存后在岗位详情页点击该书签",
+                ],
+            },
+        ],
+        "bookmarklet_note": "书签内置的服务地址为当前访问地址;换地址访问(如换机器/改端口)需重新拖一次书签。",
     }
 
 
