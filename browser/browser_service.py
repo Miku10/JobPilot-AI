@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 import time
 from pathlib import Path
@@ -40,6 +41,95 @@ def find_browser_binary(explicit: str | None = None) -> str | None:
     return None
 
 
+def _iter_profile_pids(profile_dir: Path) -> list[int]:
+    """列出命令行中包含该 profile 目录的进程 PID。
+
+    不依赖我们跟踪的 Popen 句柄:Linux 上 /usr/lib/chromium/chromium 是包装脚本,
+    会 fork 出真实浏览器进程,只杀包装 PID 会留下孤儿并占住 SingletonLock。
+    """
+    import os
+    import subprocess
+    import sys
+
+    target = str(profile_dir)
+    pids: list[int] = []
+    my = os.getpid()
+    if sys.platform == "win32":
+        try:
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "
+                 '"*' + target + '*" } | ForEach-Object { $_.ProcessId }'],
+                capture_output=True, text=True, timeout=20)
+            pids = [int(x) for x in (out.stdout or "").split() if x.strip().isdigit()]
+        except Exception:
+            pids = []
+    else:
+        try:
+            out = subprocess.run(["ps", "-Ao", "pid=,args="], capture_output=True, text=True, timeout=20)
+            for line in (out.stdout or "").splitlines():
+                line = line.strip()
+                if target not in line:
+                    continue
+                head = line.split(" ", 1)
+                if not head or not head[0].isdigit():
+                    continue
+                pid = int(head[0])
+                args = head[1] if len(head) > 1 else ""
+                if pid == my or args.startswith("ps ") or "pgrep" in args:
+                    continue          # 排除自身与查询命令本身
+                pids.append(pid)
+        except Exception:
+            pids = []
+    return sorted(set(pids))
+
+
+def _reap_profile(profile_dir: Path, grace_s: float = 4.0) -> int:
+    """终止仍占用该 profile 的浏览器进程:先 TERM,超时再 KILL。"""
+    import os
+    import signal
+    import sys
+    import time as _t
+
+    pids = _iter_profile_pids(profile_dir)
+    if not pids:
+        return 0
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    if sys.platform == "win32":
+        for pid in pids:
+            try:
+                import subprocess
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                               capture_output=True, timeout=10)
+            except Exception:
+                pass
+    deadline = _t.time() + grace_s
+    while _t.time() < deadline:
+        if not _iter_profile_pids(profile_dir):
+            break
+        _t.sleep(0.2)
+    for pid in _iter_profile_pids(profile_dir):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    return len(pids)
+
+
+def _clear_singleton_files(profile_dir: Path) -> None:
+    """清理单例锁(仅在确认无存活实例后调用,否则会破坏正在使用的会话)。"""
+    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        try:
+            (profile_dir / name).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+
 class BrowserSession:
     """一个隔离浏览器会话(单实例模型)。"""
 
@@ -60,6 +150,19 @@ class BrowserSession:
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         if self.process and self.process.poll() is None:
             return {"ok": True, "already_running": True, "endpoint": self.endpoint}
+
+        # 关键修复:先清扫仍占用该 profile 的孤儿浏览器实例。
+        # 否则新启动的浏览器会把请求移交给存活实例后自行退出,
+        # DevToolsActivePort 永远不会生成,表现为"CDP 启动超时"。
+        reaped = _reap_profile(self.profile_dir)
+        if reaped:
+            log.warning("已清理 %d 个仍占用该 profile 的残留浏览器进程", reaped)
+        _clear_singleton_files(self.profile_dir)
+        # 端口文件必须在启动前删除:存活实例不会重写它
+        try:
+            (self.profile_dir / "DevToolsActivePort").unlink(missing_ok=True)
+        except Exception:
+            pass
         args = [
             self.binary,
             f"--user-data-dir={self.profile_dir}",
@@ -83,30 +186,51 @@ class BrowserSession:
             popen_kwargs["creationflags"] = 0x00000008 | subprocess.CREATE_NEW_PROCESS_GROUP  # DETACHED_PROCESS
         else:
             popen_kwargs["start_new_session"] = True
-        self.process = subprocess.Popen(args, **popen_kwargs)
-        # 等待 DevToolsActivePort(docs02 5.3 示意逻辑)。
-        # 注意:Windows 上 chrome.exe 启动器会交接后退出,父进程退出不代表浏览器失败;
-        # 以 DevToolsActivePort 文件出现为准;启动前清理上次会话残留的旧端口文件。
         port_file = self.profile_dir / "DevToolsActivePort"
-        try:
-            port_file.unlink(missing_ok=True)
-        except Exception:
-            pass
-        deadline = time.monotonic() + 25
-        launcher_exited = False
-        while time.monotonic() < deadline:
-            if port_file.exists():
-                lines = port_file.read_text(encoding="utf-8").splitlines()
-                if lines and lines[0].isdigit():
-                    port = int(lines[0])
-                    self.endpoint = f"http://127.0.0.1:{port}"
-                    break
-            if self.process.poll() is not None:
-                launcher_exited = True  # 交接退出,不立即失败,继续等端口文件
-            await asyncio.sleep(0.2)
-        else:
-            self.stop()
-            raise TimeoutError("等待本机浏览器 CDP 端点超时" + ("(启动器已退出)" if launcher_exited else ""))
+        deadline_s = float(os.environ.get("JOBPILOT_BROWSER_START_TIMEOUT", "35"))
+
+        async def wait_endpoint() -> bool:
+            """以 DevToolsActivePort 文件出现为准。
+
+            启动器(Windows chrome.exe / Linux chromium 包装脚本)交接后退出是正常现象,
+            父进程退出不代表浏览器失败,因此不能据此提前判定。
+            """
+            deadline = time.monotonic() + deadline_s
+            while time.monotonic() < deadline:
+                if port_file.exists():
+                    try:
+                        lines = port_file.read_text(encoding="utf-8").splitlines()
+                    except OSError:
+                        lines = []
+                    if lines and lines[0].isdigit():
+                        self.endpoint = f"http://127.0.0.1:{int(lines[0])}"
+                        return True
+                await asyncio.sleep(0.2)
+            return False
+
+        self.process = subprocess.Popen(args, **popen_kwargs)
+        if not await wait_endpoint():
+            # 一次自愈:清扫孤儿与残留锁后重试启动
+            log.warning("首次启动未拿到 CDP 端点,清理残留后重试一次")
+            try:
+                self.process.terminate()
+            except Exception:
+                pass
+            self.process = None
+            _reap_profile(self.profile_dir)
+            _clear_singleton_files(self.profile_dir)
+            try:
+                port_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+            self.process = subprocess.Popen(args, **popen_kwargs)
+            if not await wait_endpoint():
+                alive = _iter_profile_pids(self.profile_dir)
+                self.stop()
+                raise TimeoutError(
+                    "等待浏览器 CDP 端点超时(已重试)。"
+                    + (f"仍有 {len(alive)} 个进程占用该 Profile,请停止应用后手动结束它们。"
+                       if alive else "可能是浏览器二进制启动失败,请检查 chromium 是否可正常运行。"))
         # 校验 /json/version + 建立 CDP 会话
         async with httpx.AsyncClient(timeout=8) as client:
             r = await client.get(f"{self.endpoint}/json/version")
@@ -154,6 +278,15 @@ class BrowserSession:
         self.process = None
         self.endpoint = None
         self.started_at = None
+        # 权威收尾:按 profile 清扫残留实例并释放单例锁,
+        # 否则下次启动会因"移交存活实例"而超时。
+        try:
+            left = _reap_profile(self.profile_dir, grace_s=5.0)
+            if left:
+                log.info("停止时清理了 %d 个仍占用 profile 的浏览器进程", left)
+        except Exception as exc:
+            log.warning("停止时清扫残留进程失败(不影响主流程): %s", exc)
+        _clear_singleton_files(self.profile_dir)
         log.info("隔离浏览器已停止 profile=%s", self.profile_id)
 
     def status(self) -> dict:

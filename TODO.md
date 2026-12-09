@@ -95,6 +95,44 @@ Chrome 禁止 https 页面向任何 `http://` 地址发 fetch,**连 127.0.0.1 �
 真正稳的路径仍是「复制 → Ctrl+V 粘贴采集」或「同步公开岗位」。
 
 
+### R. CDP 启动超时(2026-12-09,用户反馈"cdp启动超时了")
+**根因(取证确认)**:上一会话的 chromium 成为**孤儿进程**仍占着 `SingletonLock`:
+
+```
+SingletonLock -> miku-virtual-machine-1270086     ← 锁指向仍存活的 PID
+1270086 /usr/lib/chromium/chromium --user-data-dir=.../isolated-default --headless=new ...
+```
+
+此后每次 `/browser/start`:新进程发现存活单例 → 把请求移交给它 → **自己立即退出** →
+不生成 `DevToolsActivePort` → 等待 25 秒 → `504 等待本机浏览器 CDP 端点超时(启动器已退出)`。
+
+两个代码缺陷叠加导致:
+1. `stop()` 只对我们跟踪的 Popen PID 发 terminate。Linux 上 `/usr/lib/chromium/chromium` 是**包装脚本**,
+   会 fork 出真实浏览器进程(与 Windows chrome.exe 交接同类问题),因此真实进程留下孤儿。
+2. `DevToolsActivePort` 在 **Popen 之后**才删除。存活实例早先写过该文件,我们删掉后它不会重写,
+   于是新会话永远等不到端口文件。
+
+**修复**
+- [x] 新增 `_iter_profile_pids()`:按命令行中的 profile 目录找进程(**不依赖跟踪句柄**),排除自身与查询命令自匹配
+- [x] 新增 `_reap_profile()`:先 SIGTERM,超时再 SIGKILL;Windows 额外 `taskkill /F /T` 清进程树
+- [x] 新增 `_clear_singleton_files()`:仅在确认无存活实例后清理 `SingletonLock/Cookie/Socket`
+- [x] `start()` 启动前清扫孤儿 + 清锁,并把端口文件删除**移到 Popen 之前**
+- [x] `start()` 等待失败时**自愈重试一次**(清扫后重启);仍失败给出可诊断错误(是否仍有进程占用 / 二进制是否可运行)
+- [x] `stop()` 收尾按 profile 清扫并释放锁,不再只依赖 Popen 句柄
+- [x] 启动等待默认 25s → 35s,可用 `JOBPILOT_BROWSER_START_TIMEOUT` 调整(VM 冷启动在内存压力下偏慢)
+
+**验证(VM 忠实复现:强杀应用跳过优雅关闭以制造孤儿)**
+
+| 步骤 | 修复前 | 修复后 |
+|---|---|---|
+| 制造孤儿后再 start | `504`,25.2s | `200`,**1.1s** |
+| 应用日志 | 无自愈 | `已清理 2 个仍占用该 profile 的残留浏览器进程` |
+| 连续 3 轮 start/stop | 进程堆积(曾见 15 个) | 每轮 0.1-1.2s,停止后**真实浏览器进程 0 个** |
+| 单例锁 | 残留 | `(已清理,无锁)` |
+
+六套回归(含拖动、采集、UX)在本地与 VM 均通过。
+
+
 ## 待做
 
 ### M. AI 接入(代码就绪,等真实 Key)
