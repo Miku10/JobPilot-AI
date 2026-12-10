@@ -25,7 +25,11 @@ from .. import config
 
 _LOOPBACK = {"127.0.0.1", "::1", ""}
 _PUBLIC_PREFIX = ("/static/", "/gate", "/capture-inbox")
-_PUBLIC_EXACT = {"/", "/favicon.ico", "/robots.txt", "/api/v1/capture"}
+# /api/v1/capture 与 /capture/preview 由书签/桥页从第三方页面调用,
+# 无法携带本站会话 Cookie;它们已有独立的采集令牌保护,
+# 且 preview 是纯解析、不写库、只回显调用方自己提交的内容。
+_PUBLIC_EXACT = {"/", "/favicon.ico", "/robots.txt", "/api/v1/capture",
+                 "/api/v1/capture/preview"}
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 GATE_HTML = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">

@@ -391,11 +391,17 @@ def capture_history(user_id: str, limit: int = 20) -> list[dict]:
 
 
 # --------------------------------------------------------------- 书签生成
+#
+# 顺序至关重要:必须在**任何模态框之前**打开桥页窗口。
+# Chrome 的瞬时用户激活(transient activation)会被 alert/confirm 消耗,
+# 激活过期后 window.open 会被弹窗拦截器挡掉 —— 上一版"点了书签没反应"就是这个原因。
+# 因此确认与预览环节整体移到桥页完成,书签这边只负责:取正文 → 开窗口 → 投递。
 _BOOKMARKLET_JS = r"""javascript:(function(){
   var TOKEN = "__TOKEN__";
   var ENDPOINT = "__ENDPOINT__";
   var INBOX = "__INBOX__";
   var INBOX_ORIGIN = "__INBOX_ORIGIN__";
+
   function pickText(){
     var sel = ['article','main','.job-detail','.job-description','.job-sec','#job-detail',
                '.position-detail','.job-info','.content'];
@@ -405,94 +411,81 @@ _BOOKMARKLET_JS = r"""javascript:(function(){
     }
     return document.body ? document.body.innerText : '';
   }
-  function fallback(txt){
-    // 连不上服务(地址不对/服务未启动/浏览器拦截本地网络访问)时的降级。
-    // 注意:此处已不在用户点击手势内,execCommand 复制不可靠,
-    // 改为弹出一个带 selectable 文本的窗口,用户 Ctrl+A/Ctrl+C 即可。
-    var w = window.open('', '_blank');
-    var doc = w ? w.document : null;
-    var html = '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
-      + '<title>JobPilot 采集内容(服务不可达)</title>'
-      + '<body style="font-family:system-ui,\'Microsoft YaHei\',sans-serif;max-width:820px;margin:24px auto;padding:0 16px;color:#17213a">'
-      + '<h3 style="margin:0 0 6px">无法连接 JobPilot 服务</h3>'
-      + '<p style="color:#55607a;font-size:13px;line-height:1.7;margin:0 0 10px">'
-      + '目标地址:' + ENDPOINT + '<br>'
-      + '请确认服务已启动且地址正确。<b>下面的内容没有丢</b>:点击文本框 → Ctrl+A → Ctrl+C,'
-      + '回到 JobPilot「数据连接 → 采集器」粘贴即可(无需装书签、无需 Cookie)。</p>'
-      + '<textarea readonly style="width:100%;height:420px;box-sizing:border-box;'
-      + 'font-size:13px;line-height:1.6;padding:10px;border:1px solid #cfD7e6;border-radius:8px">'
-      + '</textarea></body>';
-    if (doc) {
-      doc.write(html);
-      doc.close();
-      var ta = doc.querySelector('textarea');
-      if (ta) { ta.value = txt; ta.focus(); ta.select(); }
-    } else {
-      // 弹窗被拦截:退回 alert 提示
-      alert('无法连接 JobPilot 服务:\n' + ENDPOINT + '\n\n'
-        + '请改用 JobPilot「数据连接 → 采集器」:在岗位页 Ctrl+A/Ctrl+C 复制后粘贴,无需装书签。');
-    }
-  }
+
   function bridgeSend(payload){
-    var win = window.open(INBOX, 'jobpilotCapture', 'width=620,height=720');
+    // 顶层导航不受混合内容限制;此处必须在用户激活仍有效时调用
+    var win = window.open(INBOX, 'jobpilotCapture', 'width=680,height=820');
     if (!win) {
-      alert('浏览器拦截了新窗口。请允许本站弹窗后重试,或直接改用 JobPilot「采集器」粘贴正文。');
+      alert('浏览器拦截了新窗口。\n请允许本站弹出窗口后重试,'
+          + '\n或改用 JobPilot「数据连接 → 采集器」粘贴正文(无需书签)。');
       return;
     }
     var done = false;
+    function deliver(){
+      if (done) return;
+      done = true;
+      try {
+        win.postMessage({
+          __jobpilot_capture: 1,
+          token: TOKEN,
+          page_url: location.href,
+          page_title: document.title || '',
+          text: payload
+        }, INBOX_ORIGIN);
+      } catch (e) {
+        alert('投递失败:' + e + '\n可改用「采集器」粘贴正文。');
+      }
+      window.removeEventListener('message', onMsg);
+    }
     function onMsg(ev){
       var d = ev.data || {};
-      if (d.__jobpilot_ready && !done) {
-        done = true;
-        try {
-          win.postMessage({
-            __jobpilot_capture: 1,
-            token: TOKEN,
-            page_url: location.href,
-            page_title: document.title || '',
-            text: payload
-          }, INBOX_ORIGIN);
-          window.removeEventListener('message', onMsg);
-        } catch (e) {
-          alert('投递失败:' + e + '\n可改用「采集器」粘贴正文。');
-        }
-      }
+      if (d && d.__jobpilot_ready) deliver();
     }
     window.addEventListener('message', onMsg);
-    setTimeout(function(){ if (!done) { try { win.postMessage({ __jobpilot_ping: 1 }, INBOX_ORIGIN); } catch (e) {} } }, 600);
+    // 桥页可能已先发出 ready(监听器还没挂上):主动 ping 让它重发
     setTimeout(function(){
-      if (!done) {
-        window.removeEventListener('message', onMsg);
-        alert('桥页未响应。请改用 JobPilot「数据连接 → 采集器」粘贴正文。');
-      }
+      if (done) return;
+      try { win.postMessage({ __jobpilot_ping: 1 }, INBOX_ORIGIN); } catch (e) {}
+    }, 500);
+    setTimeout(function(){
+      if (done) return;
+      window.removeEventListener('message', onMsg);
+      alert('桥页没有响应。\n请改用 JobPilot「数据连接 → 采集器」粘贴正文。');
     }, 8000);
-  }  var txt = (pickText()||'')
+  }
+
+  var txt = (pickText()||'')
       .replace(/[ \t\u3000]+/g,' ')
       .replace(/\n{3,}/g,'\n\n')
       .slice(0, 20000);
-  if (txt.length < 20) { alert('页面正文太短,请在岗位详情页点击本书签'); return; }
+  if (txt.length < 20) {
+    alert('页面正文太短。\n请在**岗位详情页**点击书签(城市列表页内容不完整)。');
+    return;
+  }
+
+  // https 页面无法向 http 服务发 fetch(混合内容,连 127.0.0.1 也拦)→ 走桥页
+  if (location.protocol === 'https:' && ENDPOINT.indexOf('http://') === 0) {
+    bridgeSend(txt);
+    return;
+  }
+
   var ok = confirm('把当前页面可见内容交给 JobPilot?\n\n'
       + '服务地址: ' + ENDPOINT + '\n'
       + '站点: ' + location.hostname + '\n'
-      + '标题: ' + (document.title||'').slice(0,40) + '\n\n'
       + '只发送页面文字;不读取、不上传 Cookie、登录状态或浏览器存储。');
   if (!ok) return;
-  // https 页面无法向 http 地址发 fetch(Chrome 混合内容限制,127.0.0.1 同样被拦),
-  // 改走桥页:顶层导航不受限制,正文通过 postMessage 在浏览器内投递(不进 URL/日志)。
-  if (location.protocol === 'https:' && ENDPOINT.indexOf('http://') === 0) { bridgeSend(txt); return; }
-  var body = JSON.stringify({
-    token: TOKEN,
-    page_url: location.href,
-    page_title: document.title || '',
-    text: txt,
-    attested: true
-  });
   fetch(ENDPOINT, {
     method: 'POST',
     headers: {'Content-Type': 'text/plain;charset=UTF-8'},
     credentials: 'omit',
     mode: 'cors',
-    body: body
+    body: JSON.stringify({
+      token: TOKEN,
+      page_url: location.href,
+      page_title: document.title || '',
+      text: txt,
+      attested: true
+    })
   }).then(function(r){
     return r.text().then(function(t){
       var d; try { d = JSON.parse(t); } catch(e) { d = {message: t.slice(0,200)}; }
@@ -512,7 +505,7 @@ _BOOKMARKLET_JS = r"""javascript:(function(){
       alert('采集失败 (' + x.status + '): ' + ((d && d.message) || JSON.stringify(d)));
     }
   }).catch(function(){
-    fallback(txt);
+    alert('无法连接 JobPilot 服务:\n' + ENDPOINT + '\n请改用「采集器」粘贴页面文字。');
   });
 })()"""
 
@@ -520,8 +513,8 @@ _BOOKMARKLET_JS = r"""javascript:(function(){
 def bookmarklet_js(app_origin: str, token: str) -> str:
     """生成可拖到书签栏的采集书签。
 
-    端点使用服务实际对外地址(不写死 127.0.0.1):
-    从 VM 或局域网访问时书签指向同一地址,避免"点了没反应"。
+    端点使用服务实际对外地址(不写死 127.0.0.1);模板内已带引号,
+    这里只注入转义后的裸值,避免出现双重引号。
     """
     safe_token = str(token).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     endpoint = str(app_origin).rstrip("/") + "/api/v1/capture"
