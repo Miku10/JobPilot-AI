@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 
 import websockets
@@ -389,14 +390,32 @@ class CDPClient:
         " return JSON.stringify({ok:true, text:(el.innerText||'').slice(0,3000)}); })()"
     )
 
+    _PLACEHOLDER_RE = re.compile(r"__SEL__|__TEXT__")
+
     def _build_eval(self, tmpl: str, **subs) -> str:
-        expr = tmpl
-        for k, v in subs.items():
-            expr = expr.replace(k, json.dumps(v, ensure_ascii=False))
-        return expr
+        """把参数安全嵌入固定审核模板。
+
+        关键:单次扫描替换(而非逐个 str.replace)。顺序替换可被利用 ——
+        若 selector 里含字面量 `__TEXT__`,第二次替换会改写**已转义进模板的字符串**,
+        从而拼出任意 JS 表达式。这里同时拒绝参数中出现占位符本身,并限制长度。
+        """
+        def repl(m):
+            key = m.group(0)
+            if key not in subs:
+                raise ValueError(f"缺少模板参数: {key}")
+            val = subs[key]
+            if not isinstance(val, str):
+                val = str(val)
+            if self._PLACEHOLDER_RE.search(val):
+                raise ValueError("参数中不允许包含模板占位符")
+            return json.dumps(val, ensure_ascii=False)
+
+        return self._PLACEHOLDER_RE.sub(repl, tmpl)
 
     async def click(self, session_id: str, selector: str) -> dict:
         """点击页面元素:固定审核模板 + 参数化 selector(Web 面板同步到网页点击)。"""
+        if not isinstance(selector, str) or len(selector) > 300:
+            return {"ok": False, "error": "selector 非法(必填且 ≤300 字符)"}
         expr = self._build_eval(self._CLICK_TMPL, __SEL__=selector)
         r = await self.send("Runtime.evaluate",
                             {"expression": expr, "returnByValue": True},
@@ -405,6 +424,10 @@ class CDPClient:
 
     async def type_text(self, session_id: str, selector: str, text: str) -> dict:
         """向输入框写入文本(触发 input/change 事件)。"""
+        if not isinstance(selector, str) or len(selector) > 300:
+            return {"ok": False, "error": "selector 非法(必填且 ≤300 字符)"}
+        if not isinstance(text, str) or len(text) > 2000:
+            return {"ok": False, "error": "text 非法(≤2000 字符)"}
         expr = self._build_eval(self._TYPE_TMPL, __SEL__=selector, __TEXT__=text)
         r = await self.send("Runtime.evaluate",
                             {"expression": expr, "returnByValue": True},
@@ -413,6 +436,8 @@ class CDPClient:
 
     async def read_text(self, session_id: str, selector: str) -> dict:
         """读取元素可见文本。"""
+        if not isinstance(selector, str) or len(selector) > 300:
+            return {"ok": False, "error": "selector 非法(必填且 ≤300 字符)"}
         expr = self._build_eval(self._TEXT_TMPL, __SEL__=selector)
         r = await self.send("Runtime.evaluate",
                             {"expression": expr, "returnByValue": True},

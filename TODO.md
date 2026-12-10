@@ -133,6 +133,55 @@ SingletonLock -> miku-virtual-machine-1270086     ← 锁指向仍存活的 PID
 六套回归(含拖动、采集、UX)在本地与 VM 均通过。
 
 
+### S. 安全与性能加固轮(2026-12-10,基于两路审计 + 逐条动态复现)
+
+**先说结论:审计里的"严重"项全部经动态验证成立,且修复过程中又暴露出两个我自己的实现缺陷。**
+
+#### 已验证并修复
+- [x] **S1 无鉴权 + 绑 0.0.0.0**:此前局域网任意设备可读全部简历/改 AI 配置/操控隔离浏览器/`confirm=DELETE` 清库
+  → 新增 `security/gate.py`:回环免登录、非回环必须持令牌(浏览器走 `/gate` 一次性换 HttpOnly+SameSite=Strict Cookie,程序化用 `X-JobPilot-Token`);写操作校验 Origin;`next` 只允许站内跳转(防开放重定向);令牌启动即生成,仅本机可反查
+  → 实测 20 项全通过:局域网读数据 401、删库 401、页面导航 302 到令牌门、错误令牌 401、Cookie 属性正确、跨源写 403、本机体验不变
+- [x] **S2 改 base_url 可外带已存 API Key**:留空 api_key 会沿用旧 Key 发往新地址
+  → 端点变更即作废旧 Key,必须重新输入;远程地址强制 https;本机推理服务(ollama 等)显式放开回环(此前被 SSRF 规则一并挡掉,根本配不了)
+- [x] **S3 `Runtime.evaluate` 模板可注入任意 JS**:`_build_eval` 顺序 `str.replace`,selector 里放 `__TEXT__` 即可改写已转义的字符串
+  → 改为**单次扫描替换**(`re.sub` + 回调),并拒绝参数中出现占位符、统一长度上限;实测注入被拒、正常参数与恶意字面量均按字符串处理
+- [x] **H4 SSRF 可被数字写法绕过**:`2130706433` / `127.1` / `0x7f000001` / `0177.0.0.1` 此前全部放行
+  → 还原十进制/十六进制/八进制/短写为标准 IP 后判定;域名做 DNS 解析并校验**全部** A/AAAA(阻断 rebinding);解析失败按拒绝处理;补常见 metadata 域名
+- [x] **H1 简历列表返回手机号/邮箱明文**(此前只是"旁边加个 masked 字段")→ 列表替换为遮蔽值,新增按需取明文端点(可审计),前端"修正"改为先取明文
+- [x] **新发现 IDOR**:`PATCH /resumes/{id}/versions/{vid}` 传了 resume_id 却从不校验归属,任何客户端猜到 version_id 就能改 → 改为 JOIN resumes 校验 user_id + 版本匹配 + 字段白名单
+- [x] **H2 删除动作自毁审计** → 删除**前**先写 begin 记录;新增 `data/audit/audit-YYYYMM.jsonl` 追加式台账(表被清空后证据仍在);删除后立即重建默认用户并刷新 `app.state`(此前要等重启才恢复,期间所有写入外键失败)
+- [x] **M8 审计 detail 被算出来又丢弃** → 加 `detail` 列并落库;台账写失败/列缺失均降级告警,**绝不让审计把业务请求打成 500**
+- [x] **M5 `raise JSONResponse` 导致 500**(缺 confirm 的删除)→ 改 return;实测 400 + 可机读错误码
+- [x] **M6 用户输入在 try 外做 int()**(`pages:"abc"` → 500)→ 类型与范围校验,400
+- [x] **M7 里程碑 PATCH 写不存在的 notes 列** → 移出白名单
+- [x] **原生 prompt 弹窗残留**(简历字段修正)→ 改应用内弹窗,并顺带修掉 URL 里写死的 `/resumes/x/`
+- [x] **SSE 广播是死代码**(`_broadcast` 定义了从未被调用,通道只会发心跳)→ 服务层加监听器注册表(避免反向 import 造成循环),通知写入后真正广播
+- [x] **同步抓取阻塞整个事件循环**(async 端点里同步 httpx + `time.sleep`,同步期间 SSE/画面/其他 API 全停)→ 改 `run_in_threadpool`
+- [x] **热路径索引缺口** → 新增 `idx_market_obs_persona`、`idx_matches_profile_job`、`idx_jobs_active_seen`(部分索引)、`idx_facts_user_type`、`idx_tasks_lease`、`idx_tasks_pending`
+- [x] **城市筛选在 location_json 上整段 LIKE**(无法用索引)→ 加 `city` STORED 生成列 + 索引,筛选改走该列
+- [x] **通知写入失败静默 return None** → 至少 warning 留痕
+
+#### 修复过程中暴露并解决的两个自身缺陷(诚实记录)
+1. `_append_journal` 读 `record['created_at']` 而我写的键是 `ts` → KeyError,不仅台账没生成,还把带审计的业务请求打成 500
+2. 用 `PRAGMA table_info` 判断生成列是否存在 —— **该视图不返回生成列**,导致每次启动重复 ALTER → `duplicate column name: city` → **VM 服务崩溃循环 39 次**;本地因隔离测试每次用全新库而没暴露
+   → 改用 `table_xinfo` 并对 duplicate 幂等;实测同一数据目录连续启动 3 次全部正常,VM 重启后新日志 0 报错
+
+#### 更正一条审计/自查中的错误结论
+- `candidate_skills(user_id, skill_id)` **并非缺索引** —— 表上有 `UNIQUE(user_id, skill_id)`,已隐含索引。我早前的索引核查脚本只看 `sqlite_master` 里的具名索引,漏了约束隐含索引,结论有误。
+
+#### 仍未做(下一轮)
+- [ ] market_service 的 N+1 与 Python 侧聚合下推(观察行 × 技能表双层循环,1k 样本约 2000 次查询 → 目标 3~4 次)
+- [ ] match_service 同一岗位 JSON 字段被 `json.loads` 2~3 次;匹配循环内逐岗去重查询
+- [ ] worker 并发度=1、固定 30s 退避、租约仅启动时回收;`background_tasks`/`task_events` 无界增长;`retention_until` 字段定义了无人使用
+- [ ] 备份未实现(`BACKUPS_DIR` 建了但无代码);无 schema 版本表/迁移运行器
+- [ ] 上传:先整包读入内存再校验大小、MIME 校验因传 None 而失效、PDF/DOCX 解压无上限(zip bomb)
+- [ ] SQLite `database is locked` 无重试;SSE 无每用户连接上限;`uid` 为空时共享队列
+- [ ] 前端整块 innerHTML 重渲染、30+ 处 api→toast→render 三连、枚举标签前后端各一份
+- [ ] 把 6 套断言脚本从工作区移**进仓库**并接 CI(仓库内现存的 `_smoke1.py` 只有 14 行、0 断言)
+- [ ] FTS5:要么真正建 `jobs_fts` 用于关键词检索,要么从自检里去掉,别报告一个没在用的能力
+- [ ] 设置页增加"访问控制"面板(本机查看/轮换令牌、查看当前来源是否被挡)
+
+
 ## 待做
 
 ### M. AI 接入(代码就绪,等真实 Key)

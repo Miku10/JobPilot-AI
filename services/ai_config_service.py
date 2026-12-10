@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+from urllib.parse import urlparse
 import json
 import os
 
@@ -91,16 +92,36 @@ def save_config(user_id: str, payload: dict) -> dict:
     if base_url and not base_url.startswith(("http://", "https://")):
         raise ValueError("API 地址必须以 http(s):// 开头")
     if base_url:
-        base_url = sanitizer.validate_source_url(base_url + "/models")[:-len("/models")]
+        # 本机推理服务(ollama / lmstudio 等)是合法用法,但会被通用 SSRF 规则拦下,
+        # 因此这里显式放开"仅回环"这一类,其余仍走 SSRF 校验,并强制 https 以免密钥明文上网。
+        host = urlparse(base_url).hostname or ""
+        is_loopback = host in ("127.0.0.1", "localhost", "::1") or host.startswith("127.")
+        if is_loopback:
+            if urlparse(base_url).scheme != "http":
+                raise ValueError("本机地址请使用 http://")
+        else:
+            if urlparse(base_url).scheme != "https":
+                raise ValueError("远程 API 地址必须使用 https,避免密钥明文传输")
+            base_url = sanitizer.validate_source_url(base_url + "/models")[:-len("/models")]
     enabled = bool(payload.get("enabled"))
     if enabled and (not base_url or not model):
         raise ValueError("启用 AI 前必须填写 API 地址与模型名")
     conn = database.get_conn()
     now = database.utcnow()
-    existing = conn.execute("SELECT api_key_stored FROM ai_config WHERE id=1").fetchone()
+    existing = conn.execute("SELECT api_key_stored, base_url FROM ai_config WHERE id=1").fetchone()
     key_stored = existing["api_key_stored"] if existing else None
+    old_base = (existing["base_url"] if existing else "") or ""
     new_key = payload.get("api_key")
-    if new_key:  # 用户提供新 Key 才覆盖;留空沿用旧 Key
+    if base_url and base_url != old_base:
+        # 端点变更 → 旧密钥立即作废,必须重新输入。
+        # 否则只需改 base_url 再点一次"测试",服务端就会把真实 Key 以 Bearer 发往新域名。
+        if new_key:
+            key_stored = _mask_store(new_key.strip())
+        else:
+            key_stored = None
+            if payload.get("require_key", True):
+                raise ValueError("更换 API 地址后必须重新填写密钥(防止既有密钥被发往新地址)")
+    elif new_key:  # 地址未变且提供了新 Key 才覆盖
         key_stored = _mask_store(new_key.strip())
     if enabled and not key_stored and payload.get("require_key", True):
         pass  # 部分本地服务(如 ollama)无需 Key

@@ -53,21 +53,37 @@ CAPTURE_TOKEN_PATH = DATA_DIR / "capture_token"
 CAPTURE_MAX_CHARS = 20000
 
 
-def get_or_create_capture_token() -> str:
-    """生成/读取本机采集令牌(首次启动自动生成,权限受限)。"""
+def _read_or_create_token(path) -> str:
+    """读取或生成受限令牌文件(首次生成随机值,权限尽量收紧)。"""
     ensure_dirs()
-    if CAPTURE_TOKEN_PATH.exists():
-        token = CAPTURE_TOKEN_PATH.read_text(encoding="utf-8").strip()
+    if path.exists():
+        token = path.read_text(encoding="utf-8").strip()
         if token:
             return token
     import secrets
     token = secrets.token_urlsafe(24)
-    CAPTURE_TOKEN_PATH.write_text(token, encoding="utf-8")
+    path.write_text(token, encoding="utf-8")
     try:
-        os.chmod(CAPTURE_TOKEN_PATH, 0o600)
+        os.chmod(path, 0o600)
     except OSError:
         pass
     return token
+
+
+def get_or_create_capture_token() -> str:
+    """书签采集令牌:防止任意网页向本地服务写入数据。"""
+    return _read_or_create_token(CAPTURE_TOKEN_PATH)
+
+
+# 访问令牌:此前所有 API 无任何鉴权,服务绑到 0.0.0.0 后,
+# 同一局域网内任意设备都能读取全部简历/画像、改 AI 配置、操控浏览器,
+# 甚至 confirm=DELETE 清空数据库。默认只放行回环地址,其余必须过令牌门。
+ACCESS_TOKEN_PATH = DATA_DIR / "access_token"
+SESSION_COOKIE = "jp_session"
+
+
+def get_or_create_access_token() -> str:
+    return _read_or_create_token(ACCESS_TOKEN_PATH)
 
 
 def ensure_dirs() -> None:

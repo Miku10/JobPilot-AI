@@ -13,6 +13,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -23,6 +24,7 @@ from .browser.capture_inbox import CAPTURE_INBOX_HTML
 from .browser.routes import register as register_browser_routes
 from .db import database
 from .security import audit, sanitizer
+from .security.gate import install_gate
 from .services import (
     career_service,
     growth_service,
@@ -62,6 +64,9 @@ def _broadcast(user_id: str, event: dict) -> None:
 async def lifespan(app: FastAPI):
     global _worker
     config.ensure_dirs()
+    # 令牌在启动时即生成:避免"提示用户去读文件,但文件还不存在"
+    config.get_or_create_access_token()
+    config.get_or_create_capture_token()
     database.init_db()
     check = database.self_check()
     if not check["ok"]:
@@ -96,6 +101,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="JobPilot AI", version="1.3.0", lifespan=lifespan)
+
+# 访问门禁:非回环来源必须持令牌;本机使用体验不变
+install_gate(app)
+
+# SSE 广播接上业务事件:此前 _broadcast 从未被调用,通道只会发心跳
+progress_service.register_listener(_broadcast)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -255,20 +266,36 @@ def api_list_resumes(request: Request):
         d = dict(r)
         parsed = json.loads(d.pop("parsed_json") or "{}")
         fields = parsed.get("fields", {})
-        # 敏感字段默认遮蔽展示(PRD 5.2)
+        # 敏感字段默认遮蔽展示(PRD 5.2):必须替换原值,
+        # 否则明文仍随列表外泄(此前只是"旁边加一个 masked 字段")。
         for k, v in fields.items():
             if k in ("phone", "email") and isinstance(v.get("value"), str):
                 v["value_masked"] = sanitizer.mask_sensitive(v["value"])
+                v["value"] = v["value_masked"]
+                v["masked"] = True
         d["fields"] = fields
         d["needs_review_keys"] = parsed.get("needs_review_keys", [])
         out.append(d)
     return out
 
 
+@app.get("/api/v1/resumes/{resume_id}/versions/{version_id}/fields/{field_key}")
+def api_resume_field(request: Request, resume_id: str, version_id: str, field_key: str):
+    """按需取单个字段明文(仅在用户点击"修正"时调用,可审计)。"""
+    uid = user_id_from_request(request)
+    try:
+        return resume_service.get_field_value(uid, resume_id, version_id, field_key)
+    except ValueError as e:
+        raise _http(e)
+
+
 @app.patch("/api/v1/resumes/{resume_id}/versions/{version_id}")
 async def api_confirm_field(request: Request, resume_id: str, version_id: str, payload: dict):
+    uid = user_id_from_request(request)
     try:
-        return resume_service.confirm_field(version_id, payload["field_key"], payload["value"])
+        return resume_service.confirm_field(
+            version_id, payload["field_key"], payload["value"],
+            user_id=uid, resume_id=resume_id)
     except (ValueError, KeyError) as e:
         raise _http(e)
 
@@ -306,11 +333,18 @@ async def api_sync_mohrss(request: Request, payload: dict = None):
     """从中国公共招聘网公开列表同步真实岗位(默认 2 页/40 条;页间休眠 1.5s)。"""
     uid = user_id_from_request(request)
     p = payload or {}
-    pages = min(int(p.get("pages", 2)), 10)
-    keyword = (p.get("keyword") or "").strip()[:40]
-    area = (p.get("area") or "").strip()[:20]
+    # 类型/范围校验:非法输入应返回 400,而不是让 int() 抛异常变成 500
     try:
-        result = mohrss_service.sync_mohrss(uid, pages=pages, keyword=keyword, area=area)
+        pages = min(max(int(p.get("pages", 2)), 1), 10)
+    except (TypeError, ValueError):
+        return _err(400, "BAD_PARAM", "pages 必须是 1-10 的整数")
+    keyword = str(p.get("keyword") or "").strip()[:40]
+    area = str(p.get("area") or "").strip()[:20]
+    try:
+        # 同步实现含网络请求与页间休眠:放到线程池,避免阻塞整个事件循环
+        # (此前直接 await 同步函数,同步期间 SSE/实时画面/其他 API 全部停摆)
+        result = await run_in_threadpool(
+            mohrss_service.sync_mohrss, uid, pages=pages, keyword=keyword, area=area)
     except ValueError as e:
         raise _http(e)
     if result.get("ok") and (result.get("imported") or result.get("updated")):
@@ -667,8 +701,14 @@ async def api_delete_all(request: Request, payload: dict):
     """
     uid = user_id_from_request(request)
     if payload.get("confirm") != "DELETE":
-        raise _err(400, "APPROVAL_REQUIRED", "删除需要 confirm=DELETE 二次确认")
+        return _err(400, "APPROVAL_REQUIRED", "删除需要 confirm=DELETE 二次确认")
     conn = database.get_conn()
+    # 先写"即将删除"的审计:该记录同时进入 data/audit/*.jsonl 台账文件,
+    # 因此即使本次操作清空了 audit_logs 表,证据链依然存在(此前是"删完再记",
+    # 且记录落在被删的表里,等于自毁痕迹)。
+    audit.log_action(uid, "data.delete_all.begin", "user", uid,
+                     result="approved", actor="user",
+                     detail="二次确认通过,准备清空全部业务数据与附件")
     # 先子表后父表,避免外键残留
     business_tables = (
         # V1.3 简历工坊
@@ -684,11 +724,18 @@ async def api_delete_all(request: Request, payload: dict):
         "applications", "resume_versions", "resumes", "career_profiles",
         "source_connections", "consents", "audit_logs", "jobs", "users",
     )
+    for t in business_tables:  # 表名必须来自常量且为合法标识符(纵深防御)
+        if not t.replace("_", "").isalnum():
+            return _err(500, "INTERNAL", f"非法表名: {t}")
     deleted = {}
     with database.tx(immediate=True) as tx:
         for table in business_tables:
             cur = tx.execute(f"DELETE FROM {table}")
             deleted[table] = cur.rowcount
+    # users 被清空后必须立即重建默认用户,否则后续所有带
+    # REFERENCES users(id) 的写入都会外键失败(此前要等到重启才恢复)。
+    new_uid = seed_demo_user()
+    app.state.demo_user_id = new_uid
     # 附件目录清空(保留目录结构)
     files_removed = 0
     for sub in (config.FILES_RESUMES, config.FILES_CERTIFICATES, config.FILES_EXPORTS):
@@ -705,7 +752,8 @@ async def api_delete_all(request: Request, payload: dict):
                     d.rmdir()
                 except OSError:
                     pass
-    audit.log_action(None, "data.delete_all", "user", None, actor="user", result="deleted")
+    audit.log_action(new_uid, "data.delete_all", "user", new_uid, result="deleted", actor="user",
+                     detail=f"tables={ {k: v for k, v in deleted.items() if v} } files_removed={files_removed}")
     return {"message": "本地业务数据与附件已清空(数据源目录、技能词典、AI 配置保留)",
             "deleted": deleted, "files_removed": files_removed}
 

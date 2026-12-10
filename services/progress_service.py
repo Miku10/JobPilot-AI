@@ -6,15 +6,37 @@ PRD 5.8/5.9:
 """
 from __future__ import annotations
 
+import logging
+
 import json
 
 from ..db import database
 from ..security import sanitizer
 
+log = logging.getLogger("jobpilot.notify")
+
 APP_STATUSES = (
     "pending_review", "saved", "preparing", "applied", "viewed", "contacting",
     "interview_scheduled", "interview_done", "offer", "rejected", "closed",
 )
+
+
+# SSE 广播等外部监听器由 main 在启动时注册,避免服务层反向依赖应用入口。
+_listeners = []
+
+
+def register_listener(fn) -> None:
+    """注册 (user_id, event) 回调。"""
+    if fn not in _listeners:
+        _listeners.append(fn)
+
+
+def _emit(user_id: str, event: dict) -> None:
+    for fn in list(_listeners):
+        try:
+            fn(user_id, event)
+        except Exception as e:  # 广播失败不能影响业务写入,但必须留痕
+            log.warning("通知广播失败(不影响已写入的通知): %s", e)
 
 
 def push_notification(user_id: str, ntype: str, payload: dict, dedupe_key: str | None = None) -> str | None:
@@ -33,8 +55,11 @@ def push_notification(user_id: str, ntype: str, payload: dict, dedupe_key: str |
                 (nid, user_id, ntype, json.dumps(payload, ensure_ascii=False), "in_app", "sent",
                  dedupe_key, database.utcnow()),
             )
+        _emit(user_id, {"type": ntype, "id": nid, "payload": payload})
         return nid
-    except Exception:
+    except Exception as e:
+        # 此前静默 return None:通知写失败完全不可见。至少留下可诊断记录。
+        log.warning("站内通知写入失败: type=%s err=%s", ntype, e)
         return None
 
 

@@ -978,6 +978,11 @@ async function renderResumes() {
     setTimeout(() => renderPage("resumes"), 2500);
   };
 }
+const RESUME_FIELD_LABELS = {
+  name: "姓名", phone: "手机号", email: "邮箱", education: "学历",
+  skills: "技能", certificates: "证书", experience: "经历",
+  expected_city: "期望城市", expected_salary: "期望薪资",
+};
 window.resumeDetail = async function (versionId) {
   const resumes = await api("GET", "/resumes").catch(() => []);
   const r = resumes.find((x) => x.version_id === versionId);
@@ -989,25 +994,41 @@ window.resumeDetail = async function (versionId) {
     ${Object.entries(fields).map(([k, v]) => `
       <div class="list-row">
         <div style="min-width:0">
-          <strong>${esc(k)}</strong>
+          <strong>${esc(RESUME_FIELD_LABELS[k] || k)}</strong>
           <div class="note">${esc(typeof v.value === "object" ? JSON.stringify(v.value) : v.value)}
-            ${v.value_masked ? `(展示: ${esc(v.value_masked)})` : ""} · 置信度 ${(v.confidence * 100).toFixed(0)}%
+            ${v.masked ? '<span class="tag gray">已遮蔽</span>' : ""} · 置信度 ${((v.confidence ?? 0) * 100).toFixed(0)}%
             ${v.review_status === "needs_review" ? '<span class="tag tag-amber">待确认</span>' : '<span class="tag tag-teal">已确认</span>'}</div>
           <div class="note">证据: ${esc(v.evidence_ref || "")}</div>
         </div>
-        <button class="btn btn-secondary btn-sm" onclick="editField('${versionId}','${esc(k)}')">修正</button>
+        <button class="btn btn-secondary btn-sm" onclick="editField('${r.id}','${versionId}','${esc(k)}')">修正</button>
       </div>`).join("")}
     <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">关闭</button></div>
   `);
 };
-window.editField = function (versionId, key) {
-  const val = prompt(`修正字段「${key}」的值(技能类字段请用逗号分隔):`);
-  if (val === null) return;
-  let value = val;
-  if (["skills", "certificates"].includes(key)) value = val.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
-  api("PATCH", `/resumes/x/versions/${versionId}`, { field_key: key, value })
-    .then(() => { toast("已确认更新"); closeModal(); renderPage("resumes"); })
-    .catch((e) => toast(e.message));
+/** 修正单个解析字段:按需取明文,用应用内弹窗(不再用浏览器原生 prompt) */
+window.editField = async function (resumeId, versionId, key) {
+  const label = RESUME_FIELD_LABELS[key] || key;
+  let current = "";
+  try {
+    const f = await api("GET", `/resumes/${resumeId}/versions/${versionId}/fields/${encodeURIComponent(key)}`);
+    current = typeof f.value === "object" ? (f.value || []).join(", ") : String(f.value ?? "");
+  } catch (e) { toast(e.message); return; }
+  openModal(`
+    <div class="modal-head"><h3>修正「${esc(label)}」</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+    <div class="field"><label for="efValue">${esc(label)}</label>
+      <input type="text" id="efValue" value="${esc(current)}"
+             placeholder="${["skills", "certificates"].includes(key) ? "逗号分隔,例如:Python, SQL" : ""}"/></div>
+    <p class="note">${["skills", "certificates"].includes(key) ? "多个值用逗号分隔。" : "确认后该字段标记为已确认,置信度置为 100%。"}</p>
+    <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" id="efSave">确认修正</button></div>`);
+  document.getElementById("efSave").onclick = async () => {
+    let value = document.getElementById("efValue").value;
+    if (["skills", "certificates"].includes(key)) value = value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+    try {
+      await api("PATCH", `/resumes/${resumeId}/versions/${versionId}`, { field_key: key, value });
+      closeModal(); toast("已确认更新"); renderPage("resumes");
+    } catch (e) { toast(e.message); }
+  };
 };
 
 // ---------- 求职进度 ----------

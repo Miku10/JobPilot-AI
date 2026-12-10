@@ -144,7 +144,7 @@ def update_milestone(user_id: str, milestone_id: str, payload: dict) -> dict:
         fields["status"] = status
     if status == "done":
         fields["completed_at"] = database.utcnow()
-    for k in ("deliverable", "acceptance_criteria", "estimated_effort", "notes"):
+    for k in ("deliverable", "acceptance_criteria", "estimated_effort"):   # 表无 notes 列,写入会报 no such column
         if k in payload and payload[k]:
             fields[k] = payload[k]
     sets = ", ".join(f"{k}=?" for k in fields)

@@ -236,15 +236,54 @@ def field_meta(latest: dict | None, key: str) -> dict:
     return (latest.get("fields") or {}).get(key) or {}
 
 
-def confirm_field(version_id: str, field_key: str, value) -> dict:
-    """用户纠错:更新字段并标记 confirmed(PRD 5.2 验收)。"""
+# 可人工修正的字段白名单(避免任意键写入 parsed_json)
+_EDITABLE_FIELDS = {
+    "name", "phone", "email", "education", "skills", "certificates",
+    "experience", "expected_city", "expected_salary",
+}
+
+# 列表等批量场景默认遮蔽的敏感字段
+_MASKED_FIELDS = ("phone", "email")
+
+
+def _load_owned_version(version_id: str, user_id: str, resume_id: str | None = None):
+    """按 owner 校验版本:此前只按 version_id 取数据,任何客户端猜到 ID 就能改(越权)。"""
     conn = database.get_conn()
-    row = conn.execute("SELECT parsed_json FROM resume_versions WHERE id=?", (version_id,)).fetchone()
+    row = conn.execute(
+        "SELECT rv.parsed_json, rv.resume_id, r.user_id"
+        " FROM resume_versions rv JOIN resumes r ON r.id = rv.resume_id"
+        " WHERE rv.id=?",
+        (version_id,),
+    ).fetchone()
     if not row:
         raise ValueError("版本不存在")
+    if row["user_id"] != user_id:
+        raise ValueError("无权操作该简历版本")
+    if resume_id and resume_id not in ("x", "") and row["resume_id"] != resume_id:
+        raise ValueError("简历与版本不匹配")
+    return row
+
+
+def get_field_value(user_id: str, resume_id: str, version_id: str, field_key: str) -> dict:
+    """按需返回单个字段明文(列表接口默认只给遮蔽值)。"""
+    row = _load_owned_version(version_id, user_id, resume_id)
+    fields = (json.loads(row["parsed_json"] or "{}").get("fields") or {})
+    if field_key not in fields:
+        raise ValueError("字段不存在")
+    return {"field_key": field_key, "value": fields[field_key].get("value")}
+
+
+def confirm_field(version_id: str, field_key: str, value, user_id: str | None = None,
+                  resume_id: str | None = None) -> dict:
+    """用户纠错:更新字段并标记 confirmed(PRD 5.2 验收)。"""
+    if field_key not in _EDITABLE_FIELDS:
+        raise ValueError(f"字段 {field_key} 不可编辑")
+    row = _load_owned_version(version_id, user_id, resume_id)
     parsed = json.loads(row["parsed_json"] or "{}")
     fields = parsed.setdefault("fields", {})
     entry = fields.setdefault(field_key, {"confidence": 1.0, "evidence_ref": "用户修改"})
+    if isinstance(value, str) and len(value) > 4000:
+        raise ValueError("字段值过长(≤4000 字符)")
     entry["value"] = value
     entry["review_status"] = "confirmed"
     entry["confidence"] = 1.0

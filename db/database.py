@@ -5,6 +5,7 @@ docs02 3.1:写事务尽量短;浏览器/模型/文件解析不得放在数据库
 """
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import threading
@@ -14,6 +15,7 @@ from datetime import datetime, timezone
 from .. import config
 
 _local = threading.local()
+log = logging.getLogger("jobpilot.db")
 
 
 def utcnow() -> str:
@@ -376,7 +378,54 @@ def init_db() -> None:
 
     init_ai_config_table(conn)
     migrate_capture_columns(conn)
+    migrate_audit_detail(conn)
+    migrate_hot_indexes(conn)
     conn.commit()
+
+
+def migrate_audit_detail(conn) -> None:
+    """审计表补 detail 列(此前 detail 被计算后丢弃,操作细节全部丢失)。"""
+    existing = {r["name"] for r in conn.execute("PRAGMA table_info(audit_logs)").fetchall()}
+    if "detail" not in existing:
+        conn.execute("ALTER TABLE audit_logs ADD COLUMN detail TEXT")
+
+
+def migrate_hot_indexes(conn) -> None:
+    """补齐热路径索引与岗位城市列。
+
+    此前多个高频过滤/排序列完全没有索引:
+    - 市场概览按 (persona_scope, observed_at) 过滤 → 全表扫
+    - 匹配逐岗位查 (career_profile_id, job_id) → 无索引随机读
+    - 岗位列表按 first_seen_at 排序 → 全表扫 + 排序
+    - 城市筛选在 location_json 上做 LIKE → 整段 JSON 参与扫描
+    """
+    conn.executescript("""
+        CREATE INDEX IF NOT EXISTS idx_market_obs_persona
+            ON market_observations(persona_scope, observed_at);
+        CREATE INDEX IF NOT EXISTS idx_matches_profile_job
+            ON job_matches(career_profile_id, job_id);
+        CREATE INDEX IF NOT EXISTS idx_jobs_active_seen
+            ON jobs(first_seen_at DESC) WHERE status='active';
+        CREATE INDEX IF NOT EXISTS idx_facts_user_type
+            ON resume_facts(user_id, fact_type);
+        CREATE INDEX IF NOT EXISTS idx_tasks_lease
+            ON background_tasks(lease_until) WHERE status='running';
+        CREATE INDEX IF NOT EXISTS idx_tasks_pending
+            ON background_tasks(status, run_at) WHERE status IN ('queued','running');
+    """)
+    # 注意:PRAGMA table_info 不返回生成列,必须用 table_xinfo,
+    # 否则每次启动都会重复 ALTER 并因 duplicate column 崩溃(VM 上实测踩过)。
+    cols = {r[1] for r in conn.execute("PRAGMA table_xinfo(jobs)").fetchall()}
+    if "city" not in cols:
+        try:
+            # 生成列:把城市从 JSON 里提出来,筛选不再扫描整段 location_json
+            conn.execute("ALTER TABLE jobs ADD COLUMN city TEXT"
+                         " GENERATED ALWAYS AS (json_extract(location_json, '$.city')) STORED")
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e):
+                raise
+            log.warning("jobs.city 已存在,跳过生成列迁移: %s", e)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_city ON jobs(city, status)")
 
 
 def migrate_capture_columns(conn) -> None:

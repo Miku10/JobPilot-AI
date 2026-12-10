@@ -249,8 +249,10 @@ def search_jobs(user_id: str, query: dict) -> list[dict]:
         where.append("career_track=?")
         params.append(query["career_track"])
     if query.get("city"):
-        where.append("location_json LIKE ?")
-        params.append(f'%"{_normalize_city(query["city"])}"%')
+        # 用生成列 city 而非在 location_json 上整段 LIKE(后者无法用索引且扫描全部 JSON 文本)
+        norm = _normalize_city(query["city"])
+        where.append("(city = ? OR city LIKE ?)")
+        params.extend([norm, f"{norm}%"])
     if query.get("keyword"):
         where.append("(title LIKE ? OR description_text LIKE ? OR company_name LIKE ?)")
         kw = f"%{query['keyword']}%"
