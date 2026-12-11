@@ -15,7 +15,7 @@ import time
 from fastapi import HTTPException, Request
 
 from ..security import audit, sanitizer
-from . import autosite, collector, guard
+from . import autosite, collect_policy, collector, guard
 from .cdp_client import _KEY_SPECS as _KEY_SPECS_PUBLIC
 
 log = logging.getLogger("jobpilot.browser.routes")
@@ -587,7 +587,7 @@ def register(app, user_id_from_request, manager):
         platform = p.get("platform") or "boss"
         keyword = str(p.get("keyword") or "").strip()[:60]
         city = str(p.get("city") or "").strip()
-        pages = min(max(int(p.get("pages", 3) or 3), 1), 8)
+        pages = min(max(int(p.get("pages", collect_policy.DEFAULT_PAGES) or 2), 1), collect_policy.MAX_PAGES)
         if platform not in autosite.PLATFORM_CONFIG:
             raise HTTPException(400, f"不支持的平台: {platform}")
         if len(keyword) < 2:
@@ -596,6 +596,16 @@ def register(app, user_id_from_request, manager):
             raise HTTPException(409, "已有采集会话在进行中,请先结束")
 
         url = autosite.build_url(platform, keyword, city, 1)
+        blocked = collect_policy.get_block(platform)
+        if blocked:
+            remain = max(1, int(blocked["until"] - time.time()))
+            raise HTTPException(
+                451, detail={"error_code": "PLATFORM_BLOCKED",
+                             "message": f"{collector.PLATFORMS[platform]['label']} 此前返回过限制信号,"
+                                        f"为避免加重限制,还需约 {remain // 60 + 1} 分钟后才允许再次采集。"
+                                        f"原因:{blocked['reason']}",
+                             "until": blocked["until"]})
+
         s = manager.session_cdp()
         s, sid, _page = await _page_session(check_guard=False)
 
@@ -660,12 +670,23 @@ def register(app, user_id_from_request, manager):
                     steps.append({"step": "stop", "reason": "会话已停止(可能命中风控信号)"})
                     break
                 await s.cdp.scroll_to(sid, (i + 1) * 1400)
-                await asyncio.sleep(2.2)
+                await asyncio.sleep(collect_policy.SCROLL_DELAY_SECONDS)
                 steps.append({"step": f"scroll{i + 1}",
                               "matched": sess.matched, "collected": len(sess.items)})
         except (ValueError, TimeoutError, ConnectionError) as e:
             sess.errors.append(f"自动采集中断: {type(e).__name__} {e}")
         finally:
+            # 封锁页检测:页面文本含"访问受限"等字样即记录,恢复前拒绝再次采集
+            try:
+                _r2 = await s.cdp.send("Runtime.evaluate",
+                                       {"expression": "(document.body && document.body.innerText || '').slice(0, 3000)",
+                                        "returnByValue": True}, session_id=sid, timeout=10)
+                page_text = (_r2.get("result") or {}).get("value") or ""
+                if collect_policy.text_has_block_signal(page_text):
+                    sess.errors.append("检测到平台封锁页(访问受限)")
+                    collect_policy.record_block(platform, "平台返回封锁页:" + page_text[:120])
+            except Exception:
+                pass
             # 释放旁听与会话:无论成功、未登录还是异常,都必须归还,否则后续调用 409
             for event in ("Network.responseReceived", "Network.loadingFinished"):
                 h = _session.get("handlers", {}).get(event)
@@ -699,7 +720,11 @@ def register(app, user_id_from_request, manager):
     def collect_state(request: Request):
         sess = _session["current"]
         if not sess:
-            return {"active": False}
+            blocks = {p: {"reason": v["reason"],
+                          "minutes_left": max(1, int((v["until"] - time.time()) // 60))}
+                      for p, v in [ (x, collect_policy.get_block(x) or {}) for x in collector.PLATFORMS ]
+                      if collect_policy.get_block(x)}
+            return {"active": False, "blocked": blocks}
         return {"active": sess.active, "platform": sess.platform,
                 "label": collector.PLATFORMS[sess.platform]["label"],
                 "matched_responses": sess.matched, "collected": len(sess.items),
@@ -735,6 +760,11 @@ def register(app, user_id_from_request, manager):
 
         result = collector.import_items(uid, sess.platform, sess.items,
                                         _session.get("page_url") or "")
+        # 若会话期间出现过封锁/风控信号,持久化,恢复前拒绝再次采集
+        for msg in sess.errors:
+            if collect_policy.text_has_block_signal(msg):
+                collect_policy.record_block(sess.platform, msg)
+                break
         _session.update({"current": None, "cdp": None, "sid": None, "handlers": {}})
         audit.log_action(uid, "browser.collect.stop", "browser_profile", sess.platform,
                          detail=f"collected={len(sess.items)} imported={result['imported']}",

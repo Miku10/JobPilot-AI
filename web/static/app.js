@@ -1780,7 +1780,8 @@ function openScreenMirror() {
   const loop = () => {
     if (!_mirror) return;
     // 后端每帧已压到 1 次 CDP 往返(实测中位 34ms),因此可用更高帧率
-    const wait = _mirror.paused ? 1200 : (_mirror.dragging ? 110 : 320);
+    // 空闲帧率 500ms:实测封锁事件后对站点友好优先;拖动时仍 110ms 保证跟手
+    const wait = _mirror.paused ? 1200 : (_mirror.dragging ? 110 : 500);
     _mirror.timer = setTimeout(() => { Promise.resolve(refresh()).finally(loop); }, wait);
   };
   _mirror.timer = setTimeout(() => { Promise.resolve(refresh()).finally(loop); }, 400);
