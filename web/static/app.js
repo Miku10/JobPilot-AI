@@ -1131,51 +1131,29 @@ async function renderSources() {
       <div id="mohrssResult"></div>
       <p class="note">合规说明:公开公共服务信息用于个人求职辅助;页间休眠 1.5 秒,不做批量抓取,不绕过任何技术措施。</p>
     </div>
-    <div class="card panel" style="margin-top:16px">
+    <div class="card panel" id="extensionCard" style="margin-top:var(--s4)">
       <div class="panel-head">
-        <h3>Python BrowserService 本地浏览器模块</h3>
-        ${browser.running ? '<span class="tag green">运行中' + (browser.headless ? " · 无头" : "") + '</span>' : '<span class="tag gray">未启动</span>'}
+        <h3>浏览器插件(推荐)</h3>
+        <span class="tag green">在你自己的浏览器里运行</span>
       </div>
-      <div style="display:flex;gap:14px;align-items:flex-start">
-        <div class="agent-badge">⌘</div>
-        <div style="flex:1">
-          <strong style="font-size:12px">隔离 Chrome Profile + Python WebSocket CDP</strong>
-          <p class="note" style="line-height:1.8">独立 Profile(非日常浏览器);CDP 仅绑定 127.0.0.1 随机端口,endpoint 只存内存;白名单能力(导航/点击/输入/读取可见 DOM);Cookie、存储导出与任意脚本注入永久禁用。无头模式适合云端/服务器部署(无显示器)。${browser.binary ? `<br/>二进制: ${esc(browser.binary)}` : "<br/>未找到浏览器,请安装 chromium"}${browser.running && browser.uptime_seconds != null ? `<br/>已运行 ${browser.uptime_seconds} 秒` : ""}</p>
-          ${!browser.running ? `
-          <div class="row-actions" style="margin-top:var(--s3)">
-            <span class="micro">后台以无头模式运行,画面在本页实时展示</span>
-            <button class="btn btn-primary btn-sm" id="browserStartBtn" style="margin-left:auto">启动隔离浏览器</button>
-          </div>` : `
-          ${(browser.blocked_hosts || []).length ? `<div class="callout warn" style="margin-bottom:var(--s3)">
-              <strong>已暂停自动操作:${esc((browser.blocked_hosts || []).map(h => h.host).join("、"))}</strong>
-              <div class="micro" style="margin-top:4px">站点要求人工验证。请在实时画面中自己完成验证;系统不会代填、也不会破解或绕过验证码。</div>
-              <button class="btn btn-primary btn-sm" style="margin-top:8px" onclick="guardResolved()">我已完成验证,恢复自动操作</button>
-            </div>` : ""}
-          <div class="career-filter" style="margin-top:12px">
-            <input type="text" id="actUrl" placeholder="页面 URL(http/https)" style="flex:2;min-width:180px"/>
-            <button class="btn btn-secondary btn-sm" id="actNav">打开</button>
-          </div>
-          <div class="career-filter">
-            <input type="text" id="actSelector" placeholder="CSS selector(如:#kw 或 a:nth-of-type(3))" style="flex:2;min-width:180px"/>
-            <input type="text" id="actText" placeholder="输入文本(用于 type)" style="flex:1;min-width:120px"/>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button class="btn btn-primary btn-sm" id="actClick">点击元素</button>
-            <button class="btn btn-secondary btn-sm" id="actType">输入文本</button>
-            <button class="btn btn-quiet btn-sm" id="actRead">读取文本</button>
-            <button class="btn btn-primary btn-sm" id="screenOpenBtn">▶ 实时画面(可点击/验证登录)</button>
-            <button class="btn btn-secondary btn-sm" onclick="browserTargets()">标签页</button>
-            <button class="btn btn-danger btn-sm" onclick="browserStop()">停止</button>
-            <button class="btn btn-danger btn-sm" onclick="browserWipe()">删除 Profile</button>
-          </div>
-          <div class="panel-head" style="margin-top:16px"><h3>动作日志</h3><button class="text-link" id="actRefresh">刷新 ↗</button></div>
-          <div id="actLogBox" class="code-box" style="max-height:180px"></div>`}
-          <div id="browserPanelResult" style="margin-top:12px"></div>
-        </div>
+      <p class="note" style="line-height:1.8">插件跑在你已登录的浏览器里,看到的就是真实页面 ——
+        不需要无头浏览器、不伪造任何环境、不读取 Cookie。你在岗位页点一下,内容就进本岗位库。</p>
+      <div class="row-actions" style="margin-top:var(--s3)">
+        <a class="btn btn-primary btn-sm" href="/api/v1/extension/download" download>下载插件(zip)</a>
+        <button class="btn btn-secondary btn-sm" id="extCopyToken">复制采集令牌</button>
+        <span class="micro" style="margin-left:auto">版本 1.0.0 · Chrome / Edge</span>
+      </div>
+      <div class="block-title">安装三步</div>
+      <ol class="note" style="margin:0;padding-left:20px;line-height:2">
+        <li>解压下载的 zip</li>
+        <li>打开 <code>chrome://extensions</code> → 右上角打开「开发者模式」→ 点「加载已解压的扩展程序」→ 选中解压出的 <code>jobpilot-extension</code> 目录</li>
+        <li>点插件图标 → 在「设置」里填同步地址(如 <code>http://192.168.66.130:8000</code>)和下面的令牌 → 保存并测试连接</li>
+      </ol>
+      <div class="notice-box" style="margin-top:var(--s3)">
+        <strong>同步地址可改</strong>:插件默认指向本机,你也可以填服务器地址;
+        提交时只发送当前页可见文字与站点名称,不附带任何 Cookie。
       </div>
     </div>
-    <div class="callout" style="margin-top:var(--s4)"><strong>最省事的用法:在岗位详情页 Ctrl+A / Ctrl+C,回到本应用任意页面按 Ctrl+V。</strong>
-      <div class="micro" style="margin-top:4px">下面的书签方式可选,装好后点一下即可采集。</div></div>
     <div class="card panel" id="captureCard" style="margin-top:var(--s4)">
       <div class="panel-head">
         <h3>采集岗位内容</h3>
@@ -1242,92 +1220,18 @@ async function loadCaptureCard() {
           <div class="micro">② <b>拖拽书签</b>:直接把按钮拖到书签栏,不经过复制;</div>
           <div class="micro">③ 想用上「复制」按钮:做本机端口转发后访问 <code>http://127.0.0.1:8000</code>(例:<code>ssh -L 8000:127.0.0.1:8000 miku@192.168.66.130</code>),或给服务配 HTTPS。</div>
         </div>` : ""}
-      <div class="tabs" role="tablist" style="margin-bottom:var(--s4)">
-        <button class="tab active" data-ctab="collector">采集器(推荐)</button>
-        <button class="tab" data-ctab="drag">拖拽书签</button>
-        <button class="tab" data-ctab="manual">手动建书签</button>
+            <div class="notice-box"><strong>不用装任何东西。</strong>在岗位页按 <b>Ctrl+A</b> 全选、<b>Ctrl+C</b> 复制,粘贴到下面;识别结果可逐字段修改后再入库。</div>
+      <div class="field"><label for="capText">页面正文 *</label>
+        <textarea id="capText" placeholder="把岗位页面内容粘贴到这里(整页复制也没关系,系统只取岗位相关部分)" style="min-height:130px"></textarea></div>
+      <div class="field"><label for="capUrl">页面地址(可选,用于识别来源站点)</label>
+        <input type="text" id="capUrl" placeholder="https://www.zhipin.com/job_detail/....html"/></div>
+      <div class="row-actions">
+        <button class="btn btn-primary btn-sm" id="capPreview">解析预览</button>
+        <button class="btn btn-secondary btn-sm" id="capClear">清空</button>
+        <span class="micro" style="margin-left:auto">服务地址:${esc(info.app_origin)}</span>
       </div>
+      <div id="capPreviewBox" style="margin-top:var(--s4)"></div>
 
-      <div class="cap-pane" id="paneCollector">
-        <div class="notice-box"><strong>不用装任何东西。</strong>在招聘网站岗位详情页按 <b>Ctrl+A</b> 全选、<b>Ctrl+C</b> 复制,粘贴到下面即可;识别结果可以逐字段修改后再入库。</div>
-        <div class="field"><label for="capText">页面正文 *</label>
-          <textarea id="capText" placeholder="把岗位页面内容粘贴到这里(整页复制也没关系,系统只取岗位相关部分)" style="min-height:130px"></textarea></div>
-        <div class="field"><label for="capUrl">页面地址(可选,用于识别来源站点)</label>
-          <input type="text" id="capUrl" placeholder="https://www.zhipin.com/job_detail/....html"/></div>
-        <div class="row-actions">
-          <button class="btn btn-primary btn-sm" id="capPreview">解析预览</button>
-          <button class="btn btn-secondary btn-sm" id="capClear">清空</button>
-          <span class="micro" style="margin-left:auto">服务地址:${esc(info.app_origin)}</span>
-        </div>
-        <div id="capPreviewBox" style="margin-top:var(--s4)"></div>
-      </div>
-
-      <div class="cap-pane" id="paneDrag" hidden>
-        <div class="row-actions" style="align-items:flex-start;gap:var(--s5)">
-          <div style="flex:1;min-width:240px">
-            <div class="micro" style="margin-bottom:8px">第 1 步:按 <b>Ctrl+Shift+B</b> 显示浏览器书签栏</div>
-            <div class="micro" style="margin-bottom:8px">第 2 步:把下面这个按钮<b>拖</b>到书签栏(不要复制网址,Chrome 会抹掉 javascript: 前缀)</div>
-            <a id="captureBookmark" href="${esc(info.bookmarklet)}" draggable="true"
-               style="display:inline-flex;align-items:center;gap:8px;min-height:36px;padding:0 16px;
-                      border-radius:10px;background:var(--accent);color:#fff;font-weight:750;font-size:13px;
-                      text-decoration:none;box-shadow:var(--shadow-2);cursor:grab">✦ JobPilot 采集此页</a>
-            <div class="micro" style="margin-top:10px">第 3 步:在岗位详情页点它 → 确认 → 自动入库并匹配</div>
-            <div class="micro" style="margin-top:6px">书签代码 ${info.bookmarklet_length} 字符 ·
-              <button class="text-link" id="copyBookmark">复制书签代码</button></div>
-          </div>
-          <div style="flex:1;min-width:240px">
-            <div class="callout"><strong>书签指向:${esc(info.endpoint)}</strong>
-              <div class="micro" style="margin-top:4px">${esc(info.bookmarklet_note)}</div></div>
-            <div class="block-title">连不上时怎么办</div>
-            <div class="point-list">
-              <div class="point"><span class="mark">!</span><span>点书签后弹"无法连接":说明服务没启动或地址变了。文字会自动复制到剪贴板,改用<b>采集器</b>粘贴即可。</span></div>
-              <div class="point"><span class="mark">!</span><span>提示令牌无效:回到本页重新拖一次书签。</span></div>
-              <div class="point"><span class="mark">!</span><span>浏览器拦截本地网络访问(部分 Chrome 版本):同样改用<b>采集器</b>。</span></div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="cap-pane" id="paneManual" hidden>
-        <div class="notice-box">Chrome 粘贴 <code>javascript:</code> 开头的网址时会自动去掉前缀,所以必须<b>手动补回</b>,否则书签点了没反应。</div>
-        <ol class="note" style="margin:0;padding-left:20px;line-height:2">
-          <li>书签栏右键 → <b>添加网页</b>,名称填「JobPilot 采集」</li>
-          <li>点下方「复制书签代码」,粘贴到「网址/URL」栏</li>
-          <li>在粘贴内容的<b>最前面手动补上</b> <code>javascript:</code>(必须以此开头)</li>
-          <li>保存,然后在岗位详情页点击该书签</li>
-        </ol>
-        <div class="row-actions" style="margin-top:var(--s4)">
-          <button class="btn btn-primary btn-sm" id="copyBookmark2">复制书签代码</button>
-          <span class="micro">代码长度 ${info.bookmarklet_length} 字符,需以 javascript: 开头</span>
-        </div>
-      </div>
-
-      <div class="block-title">自动搜索采集</div>
-      <div class="notice-box">
-        <strong>程序负责搜索与翻页,登录和验证码由你完成。</strong>
-        程序打开的是你自己搜索后也会得到的地址,并靠滚动触发下一页;
-        不构造站内接口请求、不读 Cookie。未登录时能拿到岗位与公司信息,
-        但<strong>薪资字段为空</strong>——要薪资请先在实时画面里登录。
-      </div>
-      <div class="field-grid">
-        <div class="field"><label for="acPlatform">平台</label>
-          <select id="acPlatform">
-            <option value="boss">BOSS直聘</option>
-            <option value="zhaopin">智联招聘</option>
-            <option value="yupao">鱼泡直聘</option>
-          </select></div>
-        <div class="field"><label for="acKeyword">关键词</label>
-          <input type="text" id="acKeyword" placeholder="例如:Agent 产品经理"/></div>
-        <div class="field"><label for="acCity">城市(可选)</label>
-          <input type="text" id="acCity" placeholder="内置:北上广深杭成汉苏宁西渝莞佛长郑津合青济甬"/></div>
-        <div class="field"><label for="acPages">滚动轮数(1-8)</label>
-          <input type="number" id="acPages" min="1" max="8" value="3"/></div>
-      </div>
-      <div class="row-actions" style="margin-top:var(--s3)">
-        <button class="btn btn-primary btn-sm" id="acRun">开始自动采集</button>
-        <span class="micro" id="acState">未开始</span>
-      </div>
-      <div id="acResult" style="margin-top:var(--s3)"></div>
 
       <div class="block-title">支持站点与授权状态</div>
       <div class="point-list">
@@ -1367,8 +1271,15 @@ async function loadCaptureCard() {
       };
     });
 
+    // 插件安装卡片:复制采集令牌(插件设置里要粘贴这个)
+    const extCopy = document.getElementById("extCopyToken");
+    if (extCopy) extCopy.onclick = async () => {
+      const r = await copyTextSmart(info.token, "粘贴到插件「设置 → 采集令牌」里。");
+      if (r.ok) toast("采集令牌已复制");
+    };
+
+    // 三层降级:Clipboard API(HTTP+非本机地址下不存在) → execCommand → 弹出可选全文
     const doCopy = async () => {
-      // 三层降级:Clipboard API(HTTP+非本机地址下不存在) → execCommand → 弹出可选全文
       const r = await copyTextSmart(info.bookmarklet,
         "粘贴到书签的「网址/URL」栏后,Chrome 会抹掉开头的 javascript:,请手动补回。");
       if (r.ok) toast(r.method === "clipboard" ? "已复制" : "已复制(兼容方式)");
@@ -2462,6 +2373,10 @@ window.msHarvest = function (id) {
 
 /** 采集渠道的人话标签(不把内部枚举暴露给用户) */
 function captureLabel(j) {
+  const client = j.capture_client;
+  const host = j.capture_host ? `${j.capture_host} · ` : "";
+  if (client === "extension") return `${host}浏览器插件采集`;
+  if (client === "auto") return `${host}自动采集`;
   if (j.capture_channel === "bookmarklet") {
     return j.capture_host ? `${j.capture_host} · 浏览器采集` : "浏览器采集 · 平台许可待确认";
   }

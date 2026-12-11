@@ -788,6 +788,33 @@ async def api_delete_all(request: Request, payload: dict):
 # ================= V1.3 增量 API(docs07 第三节) =================
 
 # ---- 市场洞察 ----
+@app.get("/api/v1/extension/download")
+def extension_download():
+    """打包浏览器插件供下载(加载已解压的扩展程序即可用)。"""
+    import io
+    import zipfile
+
+    from fastapi.responses import Response
+
+    root = STATIC_DIR.parent / "extension"
+    if not root.exists():
+        raise _err(404, "NOT_FOUND", "插件文件缺失")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for path in sorted(root.rglob("*")):
+            if path.is_file():
+                z.write(path, arcname=str(Path("jobpilot-extension") / path.relative_to(root)))
+    data = buf.getvalue()
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="jobpilot-extension.zip"',
+            "X-Files": str(sum(1 for _ in root.rglob("*") if _.is_file())),
+        },
+    )
+
+
 @app.get("/capture-inbox", include_in_schema=False)
 async def capture_inbox():
     """采集桥页:https 页面的书签通过它把正文投递到本地服务。
@@ -841,6 +868,9 @@ async def api_capture(request: Request):
         "page_title": payload.get("page_title"),
         "text": payload.get("text"),
         "attested": payload.get("attested"),
+        # 采集客户端(extension/bookmarklet/paste)与站点名称:同样受令牌保护
+        "client": (payload.get("client") or "").strip()[:20] or None,
+        "site_name": (payload.get("site_name") or "").strip()[:40] or None,
         # 渠道与用户修正:同样受令牌保护,只接受约定形状
         "channel": payload.get("channel") if payload.get("channel") in (
             "bookmarklet", "paste", "field_form") else "bookmarklet",

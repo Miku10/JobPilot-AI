@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  body{width:340px;margin:0;padding:14px;font:13px/1.6 system-ui,"Microsoft YaHei",sans-serif;color:#16203a;background:#fff}
+  h1{font-size:14px;margin:0 0 2px}
+  .sub{color:#55607a;font-size:11.5px;margin:0 0 10px}
+  .row{display:flex;gap:6px;align-items:center;margin:6px 0}
+  label{font-size:11px;color:#6b7590;display:block;margin:8px 0 3px;font-weight:700}
+  input{width:100%;box-sizing:border-box;height:30px;padding:0 8px;border:1px solid #cfd7e6;border-radius:7px;font-size:12px}
+  button{border:0;border-radius:8px;padding:8px 12px;font-size:12.5px;font-weight:700;cursor:pointer}
+  .primary{background:#4557d8;color:#fff;width:100%;margin-top:10px}
+  .primary:disabled{opacity:.55;cursor:default}
+  .ghost{background:#eef0f8;color:#33405c}
+  .box{border:1px solid #e3e8f2;border-radius:9px;padding:9px 10px;margin-top:10px;font-size:11.5px;color:#55607a;background:#f7f9fc}
+  .ok{color:#0A6F57;font-weight:700}
+  .bad{color:#b3261e;font-weight:700}
+  .kv{display:flex;justify-content:space-between;gap:10px;padding:2px 0}
+  .kv b{font-weight:700;color:#16203a;text-align:right;word-break:break-all}
+  details{margin-top:12px;border-top:1px solid #eef1f7;padding-top:8px}
+  summary{font-size:11.5px;color:#6b7590;cursor:pointer;font-weight:700}
+  .hint{font-size:10.5px;color:#6b7590;margin-top:6px;line-height:1.6}
+</style>
+</head>
+<body>
+  <h1>采集此页到 JobPilot</h1>
+  <p class="sub">只读取当前页面的可见文字;不读 Cookie、不上传登录凭证。</p>
+
+  <div id="siteBlock">
+    <label for="siteName">站点名称(用于来源标记)</label>
+    <input id="siteName" placeholder="例如:BOSS直聘">
+  </div>
+
+  <button class="primary" id="go">采集当前页</button>
+  <div id="out"></div>
+
+  <details>
+    <summary>设置(同步地址与令牌)</summary>
+    <label for="endpoint">同步地址</label>
+    <input id="endpoint" placeholder="http://127.0.0.1:8000">
+    <label for="token">采集令牌</label>
+    <input id="token" type="password" placeholder="从 JobPilot「数据连接」页复制">
+    <div class="row">
+      <button class="ghost" id="save">保存</button>
+      <button class="ghost" id="test">测试连接</button>
+    </div>
+    <div class="hint">令牌只保存在本机浏览器存储里;提交时不附带任何 Cookie。</div>
+  </details>
+
+<script src="popup.js"></script>
+</body>
+</html>

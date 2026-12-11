@@ -283,6 +283,11 @@ def capture_job(user_id: str, payload: dict) -> dict:
         source_code, source_name, norm_host = platform_for_host(host)
     else:
         source_code, source_name, norm_host = "manual", "用户粘贴采集", ""
+    # 插件会显式带站点名称(用户可改):未收录的站点也能正确标来源
+    user_site = (payload.get("site_name") or "").strip()
+    if user_site:
+        source_name = user_site
+    client = (payload.get("client") or "").strip() or None
     conn = database.get_conn()
     src = conn.execute("SELECT id FROM sources WHERE code=?", (source_code,)).fetchone()
     if not src:
@@ -311,23 +316,24 @@ def capture_job(user_id: str, payload: dict) -> dict:
                         (dedupe,)).fetchone()
         if dup:
             tx.execute("UPDATE jobs SET last_seen_at=?, last_verified_at=?, updated_at=?,"
-                       " description_text=?, source_url=?, capture_channel=?, capture_host=?"
-                       " WHERE id=?",
+                       " description_text=?, source_url=?, capture_channel=?, capture_host=?,"
+                       " capture_client=? WHERE id=?",
                        (now, now, now, fields["description_text"], page_url or None,
-                        channel, norm_host or None, dup["id"]))
+                        channel, norm_host or None, client, dup["id"]))
             job_id, status = dup["id"], "updated"
         else:
             job_id = sanitizer.new_id()
             tx.execute(
                 "INSERT INTO jobs (id, user_id, source_id, source_record_id, source_url, source_method,"
-                " capture_channel, capture_host, title, company_name, career_track, category_code,"
+                " capture_channel, capture_host, capture_client, title, company_name,"
+                " career_track, category_code,"
                 " location_json, salary_json, requirements_json, blue_collar_terms_json, description_text,"
                 " published_at, first_seen_at, last_seen_at, last_verified_at, source_confidence,"
                 " content_hash, dedupe_key, is_demo, status, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     job_id, user_id, source_id, None, page_url or None, "manual_import",
-                    channel, norm_host or None,
+                    channel, norm_host or None, client,
                     fields["title"], fields["company_name"], fields["career_track"], None,
                     json.dumps({"city": fields["city"]}, ensure_ascii=False),
                     json.dumps(fields["salary"], ensure_ascii=False), "{}",
@@ -362,6 +368,7 @@ def capture_job(user_id: str, payload: dict) -> dict:
         "career_track": fields["career_track"],
         "source_name": source_name,
         "capture_host": norm_host,
+        "capture_client": client,
         "authorization_basis": AUTH_BASIS,
         "matched_queued": bool(profiles),
         "note": ("已采集到本机岗位库;平台第三方工具许可待确认,仅用于个人求职辅助。"

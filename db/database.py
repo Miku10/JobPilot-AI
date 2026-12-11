@@ -416,6 +416,9 @@ def migrate_hot_indexes(conn) -> None:
     # 注意:PRAGMA table_info 不返回生成列,必须用 table_xinfo,
     # 否则每次启动都会重复 ALTER 并因 duplicate column 崩溃(VM 上实测踩过)。
     cols = {r[1] for r in conn.execute("PRAGMA table_xinfo(jobs)").fetchall()}
+    if "capture_client" not in cols:
+        # 采集客户端:extension=浏览器插件 / bookmarklet / paste / auto
+        conn.execute("ALTER TABLE jobs ADD COLUMN capture_client TEXT")
     if "collect_method" not in cols:
         # 采集方式:cdp_api=用户开启采集会话时旁听页面自身接口所得
         conn.execute("ALTER TABLE jobs ADD COLUMN collect_method TEXT")
