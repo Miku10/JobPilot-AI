@@ -152,6 +152,8 @@ def extract_fields(text: str, page_title: str, page_url: str) -> dict:
     """从页面正文提取岗位字段(复用与手动导入相同的解析规则,不依赖站点私有 DOM)。"""
     parsed = job_service._parse_job_text(text or "")
     title = (parsed.get("title") or "").strip() or _guess_title(text, page_title)
+    # 标题里常混进"要求:"/"职责:"等后缀,清掉
+    title = re.sub(r"\s*(要求|职责|职位描述|JD|任职资格)\s*[:：]?\s*$", "", title).strip()
 
     company = (parsed.get("company_name") or "").strip() or _guess_company(text, page_title)
 
@@ -180,11 +182,12 @@ def extract_fields(text: str, page_title: str, page_url: str) -> dict:
     city = _normalize_city_from_text(parsed.get("city"), text, page_url)
     track = parsed.get("career_track") or "unknown"
 
-    # 描述:优先取含岗位职责关键词的片段,否则取正文前段
+    # 描述:先按岗位职责关键词定位起点,再清洗掉标签/按钮噪声
     desc = text or ""
     idx = max(desc.find(h) for h in _TITLE_HINTS)
     if idx > 200:
         desc = desc[max(0, idx - 200):]
+    desc = clean_description(desc)
 
     return {
         "title": title[:120],
@@ -217,6 +220,62 @@ def _normalize_city_from_text(city: str | None, text: str, page_url: str) -> str
     return None
 
 
+# ─────────────────── 描述清洗与多岗位拆分 ───────────────────
+# 页面可见文字里混着大量非描述内容:行业标签、公司规模/融资、按钮文案、
+# 以及"一个页面写了多个岗位"的情况(实测:中级+高级平台运维工程师被合成一条)。
+_NOISE_LINE_RE = re.compile(
+    r"^(?:[\u4e00-\u9fa5A-Za-z0-9/·]{2,12}|收藏|分享|举报|查看|立即|投递|申请|关注|点赞|"
+    r"\d+[\-–~]\d+[Kk万千]?[元/日天月年]*|经验不限|学历不限|全职|兼职|招聘)$")
+_NOISE_KEYWORDS = ("我要招聘", "我要找工作", "登录", "注册", "APP", "下载", "无障碍",
+                   "公司简介", "联系我们", "友情链接", "©", "ICP", "营业执照")
+_ROLE_HEAD_RE = re.compile(
+    r"^((?:初级|中级|高级|资深|主任|首席|见习|实习)?[\u4e00-\u9fa5A-Za-z0-9 /+（）()·]{2,28}?"
+    r"(?:工程师|专员|经理|开发|设计师|运维|顾问|主管|架构师|技术员|师傅|领班|班长))"
+    r"\s*(?:要求|职责|职位描述|JD)?\s*[:：]?\s*$")
+
+
+def clean_description(raw: str) -> str:
+    """去掉标签行/按钮文案/联系方式等噪声,保留岗位职责正文。"""
+    kept, seen_blank = [], 0
+    for line in (raw or "").splitlines():
+        s = line.strip(" \t-–—|·、,，")
+        if not s:
+            seen_blank += 1
+            if seen_blank <= 1 and kept:
+                kept.append("")
+            continue
+        seen_blank = 0
+        if len(s) <= 12 and _NOISE_LINE_RE.match(s):
+            continue                       # 纯标签/按钮行
+        if any(k in s for k in _NOISE_KEYWORDS) and len(s) < 30:
+            continue
+        kept.append(s)
+    out = "\n".join(kept).strip()
+    return re.sub(r"\n{3,}", "\n\n", out)[:6000]
+
+
+def split_roles(text: str, fallback_title: str) -> list:
+    """识别"一个页面里多个岗位"的情况。
+
+    返回 [{title, body}, ...];未识别到多岗位时返回单元素列表。
+    """
+    lines = (text or "").splitlines()
+    heads = []
+    for i, line in enumerate(lines):
+        m = _ROLE_HEAD_RE.match(line.strip())
+        if m:
+            title = re.sub(r"\s*(要求|职责|职位描述|JD)\s*[:：]?\s*$", "", m.group(1)).strip()
+            if len(title) >= 3 and not any(title == h["title"] for h in heads):
+                heads.append({"title": title, "start": i, "body": ""})
+    if len(heads) < 2:
+        return [{"title": fallback_title, "body": text}]
+    for idx, h in enumerate(heads):
+        end = heads[idx + 1]["start"] if idx + 1 < len(heads) else len(lines)
+        h["body"] = "\n".join(lines[h["start"]:end]).strip()
+        h.pop("start", None)
+    return heads
+
+
 def preview_fields(text: str, page_title: str = "", page_url: str = "") -> dict:
     """只解析不入库:供采集器预览,用户可修改后再保存。"""
     clean = _clean_text(text)
@@ -241,6 +300,7 @@ def preview_fields(text: str, page_title: str = "", page_url: str = "") -> dict:
         "page_url": page_url or None,
         "text_length": len(clean),
         "confidence_notes": _confidence_notes(fields),
+        "roles": split_roles(fields["description_text"], fields["title"]),
     }
 
 
@@ -296,6 +356,7 @@ def capture_job(user_id: str, payload: dict) -> dict:
 
     fields = extract_fields(raw_text, payload.get("page_title") or "", page_url)
     # 用户在预览里改过的字段优先(解析不准时不必放弃这条数据)
+    # 注:多岗位拆分放在覆盖之后,避免用户手改的标题被拆散
     for key in ("title", "company_name", "city", "career_track"):
         val = overrides.get(key)
         if isinstance(val, str) and val.strip():
@@ -357,10 +418,44 @@ def capture_job(user_id: str, payload: dict) -> dict:
                                      "job_ids": [job_id]},
                        idempotency_key=f"jobmatch:{job_id}:{profiles[0]}")
 
+    # 一个页面写了多个岗位(实测:中级+高级平台运维工程师)时,逐个入库
+    extra_jobs = []
+    if not overrides:
+        roles = split_roles(fields["description_text"], fields["title"])
+        for r in roles[1:6]:
+            r_fields = dict(fields)
+            r_fields["title"] = (r.get("title") or fields["title"])[:120]
+            r_fields["description_text"] = (r.get("body") or fields["description_text"])[:6000]
+            r_dedupe = _dedupe(r_fields["company_name"], r_fields["title"], r_fields["city"],
+                               r_fields["salary"].get("period") or "negotiable")
+            with database.tx(immediate=True) as tx:
+                if tx.execute("SELECT 1 FROM jobs WHERE dedupe_key=? AND status='active'",
+                              (r_dedupe,)).fetchone():
+                    continue
+                rid = sanitizer.new_id()
+                tx.execute(
+                    "INSERT INTO jobs (id, user_id, source_id, source_record_id, source_url, source_method,"
+                    " capture_channel, capture_host, capture_client, title, company_name, career_track,"
+                    " location_json, salary_json, requirements_json, description_text,"
+                    " first_seen_at, last_seen_at, last_verified_at, source_confidence, content_hash,"
+                    " dedupe_key, is_demo, status, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (rid, user_id, source_id, None, page_url or None, "manual_import",
+                     channel, norm_host or None, client, r_fields["title"], r_fields["company_name"],
+                     r_fields["career_track"],
+                     json.dumps({"city": r_fields["city"]}, ensure_ascii=False),
+                     json.dumps(r_fields["salary"], ensure_ascii=False), "{}",
+                     r_fields["description_text"], now, now, now, 0.8,
+                     sanitizer.content_hash_text(r_fields["description_text"]), r_dedupe,
+                     0, "active", now, now),
+                )
+            extra_jobs.append({"job_id": rid, "title": r_fields["title"]})
+
     return {
         "ok": True,
         "job_id": job_id,
         "status": status,
+        "extra_roles": extra_jobs,
         "title": fields["title"],
         "company_name": fields["company_name"],
         "city": fields["city"],
