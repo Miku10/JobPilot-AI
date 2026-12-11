@@ -106,6 +106,28 @@ def _guess_city(text: str) -> str | None:
     return None
 
 
+def _guess_company_from_title(page_title: str) -> str:
+    """BOSS 等站点标题形如「岗位-公司-BOSS直聘」,公司名在第二段。"""
+    parts = [p.strip() for p in re.split(r"[-–—_|]", page_title or "") if p.strip()]
+    if len(parts) >= 2:
+        cand = parts[1]
+        if 2 <= len(cand) <= 40 and not re.search(r"(BOSS|直聘|猎聘|智联招聘|前程无忧|鱼泡|拉勾|首页|招聘网)", cand):
+            return cand
+    return ""
+
+
+def _guess_company_from_text(text: str) -> str:
+    """从正文找公司行:含 公司/集团/科技/有限/银行/事务所 且是独立短行。"""
+    for line in (text or "").splitlines()[:60]:
+        s = line.strip(" \t-–—|·、,，")
+        if not (2 < len(s) <= 40):
+            continue
+        if re.search(r"(有限公司|股份有限公司|集团|科技|银行|事务所|研究院)", s):
+            if not re.search(r"(要求|职责|描述|任职|岗位)", s):
+                return s
+    return ""
+
+
 def _guess_company(text: str, page_title: str) -> str:
     """公司信息块:优先标签后的值,其次公司名形态匹配,最后用页面标题兜底。
 
@@ -155,7 +177,10 @@ def extract_fields(text: str, page_title: str, page_url: str) -> dict:
     # 标题里常混进"要求:"/"职责:"等后缀,清掉
     title = re.sub(r"\s*(要求|职责|职位描述|JD|任职资格)\s*[:：]?\s*$", "", title).strip()
 
-    company = (parsed.get("company_name") or "").strip() or _guess_company(text, page_title)
+    company = ((parsed.get("company_name") or "").strip()
+               or _guess_company_from_title(page_title)
+               or _guess_company_from_text(text)
+               or _guess_company(text, page_title))
 
     salary = job_service.parse_salary_text(parsed.get("salary_text"))
     if salary["min"] is None:
@@ -377,7 +402,7 @@ def capture_job(user_id: str, payload: dict) -> dict:
 
     now = database.utcnow()
     dedupe = _dedupe(fields["company_name"], fields["title"], fields["city"],
-                    fields["salary"].get("period") or "negotiable")
+                    fields["salary"].get("period") or "negotiable", norm_host)
 
     with database.tx(immediate=True) as tx:
         dup = tx.execute("SELECT id, status, capture_channel FROM jobs WHERE dedupe_key=? AND status='active'",
@@ -433,7 +458,7 @@ def capture_job(user_id: str, payload: dict) -> dict:
             r_fields["title"] = (r.get("title") or fields["title"])[:120]
             r_fields["description_text"] = (r.get("body") or fields["description_text"])[:6000]
             r_dedupe = _dedupe(r_fields["company_name"], r_fields["title"], r_fields["city"],
-                               r_fields["salary"].get("period") or "negotiable")
+                               r_fields["salary"].get("period") or "negotiable", norm_host)
             with database.tx(immediate=True) as tx:
                 if tx.execute("SELECT 1 FROM jobs WHERE dedupe_key=? AND status='active'",
                               (r_dedupe,)).fetchone():
@@ -477,8 +502,15 @@ def capture_job(user_id: str, payload: dict) -> dict:
     }
 
 
-def _dedupe(company: str, title: str, city: str | None, period: str) -> str:
+def _dedupe(company: str, title: str, city: str | None, period: str, host: str = "") -> str:
+    """去重键以**公司**为主维度。
+
+    公司抓不到时用来源站点补位:否则不同公司的同名岗位会算出同一个键而互相覆盖
+    (实测:同一页面的中级/高级平台运维工程师都缺公司,曾被当成重复)。
+    """
     norm_company = re.sub(r"(有限公司|股份|集团|（.*?）|\(.*?\))", "", company or "").strip().lower()
+    if not norm_company:
+        norm_company = f"@{(host or 'unknown').lower()}"
     raw = f"{norm_company}|{(title or '').strip().lower()}|{city or ''}|{period}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
