@@ -368,6 +368,13 @@ def capture_job(user_id: str, payload: dict) -> dict:
     if fields["career_track"] in (None, "", "unknown"):
         fields["career_track"] = "white_collar"
 
+    # 一页多岗位:必须在写库**之前**切分,否则主记录会保留
+    # "中级+高级"的合并正文,标题也仍是页面标题(实测到的错误)。
+    role_split = [] if overrides else split_roles(fields["description_text"], fields["title"])
+    if len(role_split) > 1:
+        fields["title"] = (role_split[0].get("title") or fields["title"])[:120]
+        fields["description_text"] = (role_split[0].get("body") or fields["description_text"])[:6000]
+
     now = database.utcnow()
     dedupe = _dedupe(fields["company_name"], fields["title"], fields["city"],
                     fields["salary"].get("period") or "negotiable")
@@ -418,11 +425,10 @@ def capture_job(user_id: str, payload: dict) -> dict:
                                      "job_ids": [job_id]},
                        idempotency_key=f"jobmatch:{job_id}:{profiles[0]}")
 
-    # 一个页面写了多个岗位(实测:中级+高级平台运维工程师)时,逐个入库
+    # 一页多岗位(实测:中级+高级平台运维工程师)时,第 2 段起分别入库
     extra_jobs = []
-    if not overrides:
-        roles = split_roles(fields["description_text"], fields["title"])
-        for r in roles[1:6]:
+    if len(role_split) > 1:
+        for r in role_split[1:6]:
             r_fields = dict(fields)
             r_fields["title"] = (r.get("title") or fields["title"])[:120]
             r_fields["description_text"] = (r.get("body") or fields["description_text"])[:6000]
