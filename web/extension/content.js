@@ -23,11 +23,16 @@
 
   // 详情容器:取文字量最大的一个(避免选到只含标题的空壳)
   let detail = null, bestLen = 0;
+  const candidates = [];
   for (const s of DETAIL_SELECTORS) {
+    let maxLen = 0, count = 0;
     document.querySelectorAll(s).forEach((el) => {
       const len = (el.innerText || "").length;
+      count += 1;
+      if (len > maxLen) maxLen = len;
       if (len > bestLen) { bestLen = len; detail = el; }
     });
+    if (count) candidates.push({ sel: s, count, maxLen });
   }
   const scoped = detail && bestLen > 200;
   const text = (scoped ? detail.innerText : (document.body ? document.body.innerText : "")) || "";
@@ -50,6 +55,8 @@
     length: text.length,
     scoped: !!scoped,          // 是否成功锁定详情区
     scopeLen: bestLen,
+    candidates,                // 每个候选选择器的命中数与最大文字量(诊断用)
+    files: { url: location.href, docTitle: document.title || "" },
     fields,
   };
 })();

@@ -46,7 +46,9 @@ async function probe(tabId) {
   const res = await runInPage(tabId);
   if (!res || !res.ok) return { ok: false, error: (res && res.error) || "无法读取页面" };
   return { ok: true, host: res.host, siteName: siteNameFor(res.host), length: res.length,
-           title: res.title, url: res.url, links: (res.links || []).length };
+           title: res.title, url: res.url, links: (res.links || []).length,
+           scoped: !!res.scoped, scopeLen: res.scopeLen || 0,
+           candidates: res.candidates || [], fields: res.fields || {} };
 }
 
 async function runInPage(tabId) {

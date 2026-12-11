@@ -22,8 +22,12 @@ async function initSite() {
   const r = await chrome.runtime.sendMessage({ type: "probe", tabId: tab.id });
   if (r && r.ok) {
     $("siteName").value = r.siteName || "";
-    out(`当前页:${escapeHtml(r.siteName || r.host)} · 正文 ${r.length} 字符`
-      + (r.links ? ` · 本页有 ${r.links} 个岗位链接(仅提示,不自动采集)` : ""));
+    const cands = (r.candidates || []).map((c) => `${c.sel} ×${c.count} 最长${c.maxLen}`).join("\n");
+    const f = r.fields || {};
+    out(`当前页:${escapeHtml(r.siteName || r.host)} · 正文 ${r.length} 字符<br/>
+      <b>详情区锁定:${r.scoped ? "是" : "否"}</b>(${r.scopeLen || 0} 字符)<br/>
+      读到的字段:标题 <code>${escapeHtml(f.title || "空")}</code> · 公司 <code>${escapeHtml(f.company_name || "空")}</code> · 薪资 <code>${escapeHtml(f.salary_text || "空")}</code><br/>
+      <details><summary>选择器命中(诊断)</summary><pre style="white-space:pre-wrap;font-size:10.5px">${escapeHtml(cands || "无命中")}</pre></details>`);
   } else {
     out(`读不到此页:${escapeHtml((r && r.error) || "未知原因")}`);
   }
