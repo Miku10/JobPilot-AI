@@ -380,6 +380,22 @@ def capture_job(user_id: str, payload: dict) -> dict:
     source_id = src["id"]
 
     fields = extract_fields(raw_text, payload.get("page_title") or "", page_url)
+
+    # 插件在详情区直接读到的字段优先于"整页猜测":BOSS/智联 常见"左列表+右详情"同屏,
+    # 整页取文字会把列表项混进来,而详情区的选择器是准的。
+    pf = payload.get("page_fields") or {}
+    if isinstance(pf, dict):
+        if isinstance(pf.get("title"), str) and pf["title"].strip():
+            fields["title"] = pf["title"].strip()[:120]
+        if isinstance(pf.get("company_name"), str) and pf["company_name"].strip():
+            fields["company_name"] = pf["company_name"].strip()[:120]
+        if isinstance(pf.get("salary_text"), str) and pf["salary_text"].strip():
+            fields["salary"] = job_service.parse_salary_text(pf["salary_text"].strip())
+        if isinstance(pf.get("city"), str) and pf["city"].strip():
+            city_hint = re.sub(r"(·.*|市|区.*)$", "", pf["city"].strip())
+            if 2 <= len(city_hint) <= 6:
+                fields["city"] = city_hint
+
     # 用户在预览里改过的字段优先(解析不准时不必放弃这条数据)
     # 注:多岗位拆分放在覆盖之后,避免用户手改的标题被拆散
     for key in ("title", "company_name", "city", "career_track"):
@@ -392,6 +408,15 @@ def capture_job(user_id: str, payload: dict) -> dict:
         fields["salary"] = job_service.parse_salary_text(overrides["salary_text"])
     if fields["career_track"] in (None, "", "unknown"):
         fields["career_track"] = "white_collar"
+
+    # 列表页守卫:整页拼接的内容不入库(用户手改过字段时放行)
+    if not overrides:
+        why = looks_like_listing_page(fields["description_text"],
+                                      payload.get("page_title") or "", page_url or "")
+        if why:
+            return {"ok": False, "error_code": "NEED_JOB_DETAIL", "message": why,
+                    "hint": "在列表页点开具体岗位,进入职位详情页后再次采集即可。",
+                    "page_title": (payload.get("page_title") or "")[:80]}
 
     # 一页多岗位:必须在写库**之前**切分,否则主记录会保留
     # "中级+高级"的合并正文,标题也仍是页面标题(实测到的错误)。
@@ -500,6 +525,29 @@ def capture_job(user_id: str, payload: dict) -> dict:
         "note": ("已采集到本机岗位库;平台第三方工具许可待确认,仅用于个人求职辅助。"
                  if status == "captured" else "该岗位已存在,已更新采集时间与来源。"),
     }
+
+
+def looks_like_listing_page(text: str, page_title: str, page_url: str) -> str:
+    """判断采集内容是不是"列表/搜索页"而非单个岗位详情页。
+
+    实测:在智联列表页采集会得到标题「长株潭热门职位招聘 2026年热门职位招聘信息」、
+    公司为空、地点"未填写",描述是多个岗位要求的拼接 —— 存进库就是垃圾数据。
+    宁可拒收并提示用户打开详情页。
+    """
+    title = (page_title or "").strip()
+    url = (page_url or "").lower()
+    t = text or ""
+
+    # 只保留强证据:页面自己写了"未填写",或出现 3 个以上岗位段且公司为空。
+    # 注意:不能用页面标题/URL 判断 —— BOSS 正常页面是"左列表+右详情"同屏,
+    # 标题往往是通用的招聘信息标题,按标题判会误杀(实测踩过)。
+    if re.search(r"(用工方|公司|地点|薪资)\s*未填写", t[:800]):
+        return "页面显示'用工方/地点未填写',这是列表页占位内容"
+    roles = split_roles(t, title)
+    if len(roles) >= 3:
+        return f"页面包含 {len(roles)} 个岗位,疑似列表页;请分别打开岗位详情页采集"
+    return ""
+
 
 
 def _dedupe(company: str, title: str, city: str | None, period: str, host: str = "") -> str:

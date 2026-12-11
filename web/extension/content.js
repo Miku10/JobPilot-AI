@@ -1,43 +1,55 @@
-// 读取当前页面"用户能看到的文字",不做任何自动化操作。
-// 约束:不读 document.cookie、不读 localStorage、不读任何凭证。
+// 从当前页取"岗位详情"内容。只读可见文字,不碰 Cookie/存储。
+// 关键:BOSS/智联 常见"左侧列表 + 右侧详情"同屏,若取 document.body 会把
+// 多个列表项拼进一条岗位。这里优先锁定详情容器,再回退到整页。
 (function () {
-  function visibleText() {
-    const sel = ["article", "main", ".job-detail", ".job-description", ".job-sec",
-      "#job-detail", ".position-detail", ".job-info", ".content", ".job-detail-box"];
-    for (const s of sel) {
+  const DETAIL_SELECTORS = [
+    ".job-detail-box", ".job-detail", ".detail-content", "#job-detail",
+    ".job-sec", ".position-detail", ".job-description", ".job-intro-container",
+    ".job-summary", "article", "main",
+  ];
+  const TITLE_SELECTORS = [".job-banner .name", ".job-name", ".name h1", "h1", ".job-title"];
+  const COMPANY_SELECTORS = [".company-info a", ".company-name", ".sider-company .name", ".job-banner .company"];
+  const SALARY_SELECTORS = [".job-banner .salary", ".salary", ".job-salary"];
+  const CITY_SELECTORS = [".job-banner .text", ".job-area", ".city", ".job-location"];
+
+  const firstText = (sels) => {
+    for (const s of sels) {
       const el = document.querySelector(s);
-      if (el && (el.innerText || "").length > 200) return el.innerText;
+      const t = el && (el.innerText || "").trim();
+      if (t) return t.replace(/\s+/g, " ").slice(0, 120);
     }
-    return document.body ? document.body.innerText : "";
-  }
+    return "";
+  };
 
-  function jobLinks() {
-    // 列表页:收集当前页可见的岗位详情链接(仅展示用,由用户决定是否逐个采集)
-    const out = [];
-    const seen = new Set();
-    document.querySelectorAll("a[href*='job_detail'], a[href*='/job/']").forEach((a) => {
-      const href = a.href;
-      if (!href || seen.has(href)) return;
-      const text = (a.innerText || "").trim().replace(/\s+/g, " ");
-      if (text.length < 4) return;
-      seen.add(href);
-      out.push({ url: href, title: text.slice(0, 80) });
+  // 详情容器:取文字量最大的一个(避免选到只含标题的空壳)
+  let detail = null, bestLen = 0;
+  for (const s of DETAIL_SELECTORS) {
+    document.querySelectorAll(s).forEach((el) => {
+      const len = (el.innerText || "").length;
+      if (len > bestLen) { bestLen = len; detail = el; }
     });
-    return out.slice(0, 40);
   }
+  const scoped = detail && bestLen > 200;
+  const text = (scoped ? detail.innerText : (document.body ? document.body.innerText : "")) || "";
 
-  const text = (visibleText() || "")
-    .replace(/[ \t\u3000]+/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
-    .slice(0, 20000);
+  const fields = {
+    title: firstText(TITLE_SELECTORS),
+    company_name: firstText(COMPANY_SELECTORS),
+    salary_text: firstText(SALARY_SELECTORS),
+    city: firstText(CITY_SELECTORS),
+  };
+  // 标题若等于页面标题,视为没取到(交给后端按正文/公司判断)
+  if (fields.title && fields.title === (document.title || "").trim()) fields.title = "";
 
   return {
     ok: true,
     url: location.href,
     host: location.hostname,
     title: document.title || "",
-    text,
+    text: text.replace(/[ \t\u3000]+/g, " ").replace(/\n{3,}/g, "\n\n").slice(0, 20000),
     length: text.length,
-    links: jobLinks(),
+    scoped: !!scoped,          // 是否成功锁定详情区
+    scopeLen: bestLen,
+    fields,
   };
 })();

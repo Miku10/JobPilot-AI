@@ -871,6 +871,9 @@ async def api_capture(request: Request):
         # 采集客户端(extension/bookmarklet/paste)与站点名称:同样受令牌保护
         "client": (payload.get("client") or "").strip()[:20] or None,
         "site_name": (payload.get("site_name") or "").strip()[:40] or None,
+        # 插件在详情区读到的结构化字段(标题/公司/薪资/城市),优先于整页猜测
+        "page_fields": payload.get("page_fields") if isinstance(payload.get("page_fields"), dict) else None,
+        "scoped": bool(payload.get("scoped")) if payload.get("scoped") is not None else None,
         # 渠道与用户修正:同样受令牌保护,只接受约定形状
         "channel": payload.get("channel") if payload.get("channel") in (
             "bookmarklet", "paste", "field_form") else "bookmarklet",

@@ -80,6 +80,8 @@ async function capture(tabId, siteNameOverride) {
     attested: true,
     client: "extension",       // 标记采集客户端
     site_name: siteName,       // 用户可改的站点名称,用于来源标记
+    page_fields: page.fields || {},   // 详情区读到的标题/公司/薪资/城市
+    scoped: !!page.scoped,            // 是否成功锁定详情区(左列表右详情同屏时很关键)
   });
 
   const base = String(cfg.endpoint || "").replace(/\/+$/, "");
