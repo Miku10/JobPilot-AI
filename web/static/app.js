@@ -218,9 +218,12 @@ function pageFromPath() {
   return PAGE_KEYS.includes(key) ? key : "dashboard";
 }
 
-document.querySelectorAll(".side-link").forEach((btn) => {
+document.querySelectorAll(".side-link[data-nav]").forEach((btn) => {
   btn.addEventListener("click", () => renderPage(btn.dataset.nav));
 });
+// 移动端「更多」:侧边栏在窄屏下只留 4 项主任务,其余收进浮层
+const sideMoreBtn = document.getElementById("sideMore");
+if (sideMoreBtn) sideMoreBtn.addEventListener("click", openMoreSheet);
 
 window.addEventListener("DOMContentLoaded", async () => {
   state.profiles = await api("GET", "/career-profiles").catch(() => []);
@@ -476,6 +479,24 @@ function jobCardHtml(m, j) {
 function bindNavLinks(root) {
   root.querySelectorAll("[data-nav]").forEach((el) => {
     el.addEventListener("click", () => renderPage(el.dataset.nav));
+  });
+}
+
+/** 移动端「更多」导航浮层:列出被收起的页面,点击即跳转 */
+function openMoreSheet() {
+  const primary = new Set(["dashboard", "jobs", "resumes", "progress"]);
+  const items = [...document.querySelectorAll('.sidebar .side-link[data-nav]')]
+    .filter((b) => !primary.has(b.dataset.nav))
+    .map((b) => ({ nav: b.dataset.nav, label: b.textContent.trim(), icon: (b.querySelector(".icon") || {}).textContent || "" }));
+  openModal(`
+    <div class="modal-head"><h3>更多功能</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+    <p class="note">手机屏幕放不下全部入口,这里收起了 ${items.length} 项。点一下即进入。</p>
+    <div class="more-sheet">
+      ${items.map((it) => `<button data-more="${esc(it.nav)}"><span class="icon">${esc(it.icon)}</span>${esc(it.label)}</button>`).join("")}
+    </div>
+    <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">关闭</button></div>`);
+  document.querySelectorAll("[data-more]").forEach((b) => {
+    b.onclick = () => { closeModal(); renderPage(b.dataset.more); };
   });
 }
 

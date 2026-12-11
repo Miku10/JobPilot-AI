@@ -146,3 +146,26 @@ input[type=range]{accent-color:#526cf5}
 .btn:active{transform:none}
 .feature-card,.persona{transition:transform 160ms cubic-bezier(.2,.7,.3,1),box-shadow 160ms cubic-bezier(.2,.7,.3,1)}
 @media (prefers-reduced-motion:reduce){*{animation-duration:1ms!important;transition-duration:1ms!important}.btn:hover,.feature-card:hover{transform:none}}
+
+/* ============================================================================
+   第二轮对比度修正(2026-12-10,视觉 QA 探针实测)
+   上一轮用的 #6B7590 只对纯白成立(4.59:1);在带色面板底(#F7F9FC / #FBF2E4 /
+   #E7F6F1 / #EDEFFB)上实测只有 4.01–4.35,低于 4.5。统一降到 #5F6880:
+     白 5.56 / surface-2 5.27 / warn-weak 5.01 / ok-weak 4.99 / accent-weak 4.85
+   同时补上被漏掉的 .preview-url(原 #a4adbf 仅 2.26:1)与 .empty-state(#9aa3b4)。
+   小字下限:9px/9.5px/10px → 10.5px。
+   ========================================================================== */
+.preview-url{color:#5F6880;font-size:10.5px}
+.preview-nav{color:#5F6880}
+.preview-job small,.preview-agent small span,.preview-greet small{color:#5F6880}
+.preview-stat small,.preview-label{color:#5F6880;font-size:10.5px}
+.preview-agent strong{font-size:10.5px}
+.preview-agent small{font-size:10.5px;color:#5F6880}
+.hero-note{color:#5F6880}
+.source-word em{color:#5F6880}
+.source-inner>span{color:#5F6880}
+.section-head p,.feature-card p,.persona p,.hero-lead,.step p,.float-card p{color:#55607A}
+.empty-state{color:#5F6880;font-size:12.5px}
+.brand small{color:#5F6880;font-size:10.5px}
+.eyebrow{font-size:11.5px;color:#4557D8}
+.window-dot{background:#C9D2E4}

@@ -48,6 +48,33 @@ TEMPLATES_DIR = Path(__file__).parent / "web" / "templates"
 STATIC_DIR = Path(__file__).parent / "web" / "static"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
+# 静态资源加内容版本参数:此前 /static/app.css 无版本,浏览器启发式缓存会让
+# 前端修复"改了但用户看不到",反复被当成没修好(实测踩过)。
+_VER_CACHE: dict[str, tuple[float, int, str]] = {}
+
+
+def _static_version(name: str) -> str:
+    path = STATIC_DIR / name
+    try:
+        st = path.stat()
+    except OSError:
+        return "0"
+    hit = _VER_CACHE.get(name)
+    if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+        return hit[2]
+    import hashlib
+
+    digest = hashlib.md5(f"{name}-{st.st_mtime_ns}-{st.st_size}".encode()).hexdigest()[:10]
+    _VER_CACHE[name] = (st.st_mtime_ns, st.st_size, digest)
+    return digest
+
+
+def _static_url(name: str) -> str:
+    return f"/static/{name}?v={_static_version(name)}"
+
+
+templates.env.globals["static"] = _static_url
+
 _worker: runner.Worker | None = None
 _sse_queues: dict[str, set[asyncio.Queue]] = {}
 

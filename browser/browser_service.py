@@ -244,12 +244,17 @@ class BrowserSession:
         # UA 覆盖:去掉 Headless 标记,降低"用户主动浏览"被站点误判为脚本的概率。
         # 目的仅是减少误判,不用于绕过验证码或风控。
         try:
-            raw_ua = (info.get("userAgent") or "").strip()
+            # /json/version(HTTP)返回 "User-Agent"(带连字符);CDP Browser.getVersion
+            # 返回 "userAgent"。此前只读了后者,而本模块用的是前者 → 永远取不到,
+            # UA 覆盖从未生效且被本 except 静默吞掉。
+            raw_ua = (info.get("User-Agent") or info.get("userAgent") or "").strip()
             if raw_ua and "Headless" in raw_ua:
                 await self.cdp.set_user_agent(raw_ua.replace("HeadlessChrome", "Chrome").replace("Headless", ""))
                 log.info("已覆盖 UA 以去除 Headless 标记")
+            else:
+                log.info("未检测到 Headless UA,跳过覆盖(原 UA: %s)", raw_ua[:80])
         except Exception as exc:
-            log.warning("UA 覆盖失败(不影响基本功能): %s", exc)
+            log.warning("UA 覆盖失败(将以 Headless UA 运行,更易被站点误判): %s", exc)
         self.started_at = time.time()
         log.info("隔离浏览器已启动 profile=%s endpoint 在内存中保存", self.profile_id)
         return {"ok": True, "browser": info.get("Browser", "unknown"), "profile_id": self.profile_id}

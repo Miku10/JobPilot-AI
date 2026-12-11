@@ -25,7 +25,7 @@
   --surface-2: #F7F9FC;
   --content: #16203A;
   --content-2: #55607A;
-  --content-3: #6B7590;
+  --content-3: #5F6880;   /* 实测:白 5.56 / 带色面板最低 4.85(旧值 #6B7590 在带色底上仅 4.01,不达标) */
   --line: #E3E8F2;
   --line-strong: #CFD7E6;
 
@@ -34,7 +34,7 @@
   --accent-weak: #EEF1FE;
   --accent-line: #D6DDFB;
 
-  --ok: #087F63;
+  --ok: #0A6F57;   /* 实测:ok-weak 底 5.50(旧值 4.46 不达标) */
   --ok-weak: #E7F6F1;
   --warn: #96601C;
   --warn-weak: #FBF2E4;
@@ -146,10 +146,14 @@ img { max-width: 100%; }
 
 /* ------------------------------------------------------------- controls */
 
-/* 文本类控件:用排除式选择器,同时覆盖"没写 type 属性"的 input
-   (CSS 属性选择器不匹配默认值,<input> 不带 type 时不会命中 [type="text"]) */
-input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="range"]):not([type="color"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="image"]):not([type="search"]),
-input[type="search"], textarea, select {
+/* 文本类控件基础样式。
+   特异度刻意保持最低(每个选择器 (0,1,0)):此前用 `input:not([type=…])` 连写 8 个
+   :not() 会累加成 (0,8,1),压过 `.search-global input`(0,1,1) 等组件规则,
+   导致"外层容器边框 + 内层 input 边框"双重边框、以及筛选栏宽度被覆盖。
+   现在所有 input 均已带显式 type,故用显式列表 + `input:not([type])` 兜底。 */
+input:not([type]), input[type="text"], input[type="search"], input[type="number"],
+input[type="url"], input[type="email"], input[type="password"], input[type="date"],
+input[type="time"], textarea, select {
   width: 100%;
   height: 36px;
   padding: 0 11px;
@@ -398,6 +402,10 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) {
 .icon-btn:hover { background: var(--surface-2); color: var(--content); }
 
 .text-link {
+  /* 命中区下限 24px(WCAG 2.5.8);视觉尺寸保持不变 */
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
   border: 0;
   background: none;
   padding: 0;
@@ -553,6 +561,18 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) {
   font-size: 12px;
 }
 .search-global:focus-within { border-color: var(--accent); box-shadow: var(--focus-ring); }
+/* 容器已经用 :focus-within 画环时,抑制内部控件自己的 :focus-visible 环,
+   否则会出现"两层蓝框",看起来像多个输入框重叠(用户实测反馈的问题)。
+   焦点可达性不受影响:环仍在,只是由容器承担。 */
+.search-global input:focus-visible,
+.agent-input input:focus-visible,
+.chat-input input:focus-visible,
+.chat-input textarea:focus-visible,
+.filterbar input:focus-visible,
+.mirror-bar input:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
 .search-global input {
   flex: 1;
   min-width: 0;
@@ -1400,13 +1420,15 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) {
 .connector-info { min-width: 0; flex: 1; }
 .connector-info strong { display: block; font-size: 12px; font-weight: 700; }
 .connector-info small {
-  display: block;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   margin-top: 1px;
   font-size: 11px;
   color: var(--content-2);
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.5;
 }
 
 .status-text {
@@ -1777,3 +1799,28 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) {
 @media (max-height: 820px) {
   .side-bottom { display: none; }
 }
+
+
+/* ============================================================
+   移动端导航(2026-12-10 视觉 QA 实测修正)
+   实测:12 项在 390px 视口下需要 734px,6 项被推出屏幕外且无滚动提示。
+   处理:底部条只留 4 项主任务 + 「更多」浮层收其余 8 项;路由与页面结构不变。
+   ============================================================ */
+.side-more { display: none; }
+
+@media (max-width: 760px) {
+  .sidebar { overflow-x: hidden; justify-content: space-between; gap: 0; padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px)); }
+  .side-link:not([data-primary]) { display: none; }
+  .side-more { display: flex; }
+  .side-link, .side-more { min-width: 0; flex: 1 1 0; min-height: 52px; }
+}
+
+/* 「更多」浮层 */
+.more-sheet { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s2); }
+.more-sheet button {
+  display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 12px;
+  border: 1px solid var(--line-strong); border-radius: var(--r-control);
+  background: var(--surface); color: var(--content); font-size: 13px; font-weight: 650; cursor: pointer;
+}
+.more-sheet button:hover { border-color: var(--accent); background: var(--accent-weak); }
+.more-sheet .icon { width: 18px; text-align: center; color: var(--content-2); }

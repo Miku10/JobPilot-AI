@@ -4,7 +4,7 @@
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
 <title>JobPilot AI · 求职工作台</title>
-<link rel="stylesheet" href="/static/app.css"/>
+<link rel="stylesheet" href="{{ static('app.css') }}"/>
 </head>
 <body>
 <div id="app">
@@ -23,13 +23,13 @@
   <div class="app-layout">
     <aside class="sidebar">
       <div class="side-section-label">WORKSPACE</div>
-      <button class="side-link" data-nav="dashboard"><span class="icon">▦</span>工作台</button>
-      <button class="side-link" data-nav="jobs"><span class="icon">⌕</span>岗位发现</button>
+      <button class="side-link" data-nav="dashboard" data-primary><span class="icon">▦</span>工作台</button>
+      <button class="side-link" data-nav="jobs" data-primary><span class="icon">⌕</span>岗位发现</button>
       <button class="side-link" data-nav="monitors"><span class="icon">◷</span>监测任务</button>
       <button class="side-link" data-nav="agent"><span class="icon">✧</span>AI Agent</button>
       <div class="side-section-label">MY CAREER</div>
-      <button class="side-link" data-nav="resumes"><span class="icon">▤</span>我的简历</button>
-      <button class="side-link" data-nav="progress"><span class="icon">▥</span>求职进度</button>
+      <button class="side-link" data-nav="resumes" data-primary><span class="icon">▤</span>我的简历</button>
+      <button class="side-link" data-nav="progress" data-primary><span class="icon">▥</span>求职进度</button>
       <div class="side-section-label">CAREER INTELLIGENCE</div>
       <button class="side-link" data-nav="market"><span class="icon">⌁</span>市场洞察</button>
       <button class="side-link" data-nav="career"><span class="icon">◎</span>我的竞争力</button>
@@ -38,6 +38,8 @@
       <div class="side-section-label">PREFERENCES</div>
       <button class="side-link" data-nav="sources"><span class="icon">◉</span>数据连接</button>
       <button class="side-link" data-nav="settings"><span class="icon">⚙</span>设置与隐私</button>
+      <!-- 移动端专用:12 项在 390px 下放不下(实测需 734px),主任务 4 项 + 更多浮层 -->
+      <button class="side-link side-more" id="sideMore"><span class="icon">⋯</span>更多</button>
       <div class="side-bottom"><div class="connector-mini"><strong><span class="dot"></span> Agent 运行状态</strong><p>任务引擎就绪,后台任务持续运行。</p><button class="btn btn-quiet btn-sm" data-nav="agent">查看执行记录 ↗</button></div></div>
     </aside>
     <main class="app-main" id="mainContent"></main>
@@ -48,6 +50,6 @@
 <script>
   document.getElementById("appBrandIcon").textContent = "✦";
 </script>
-<script src="/static/app.js"></script>
+<script src="{{ static('app.js') }}"></script>
 </body>
 </html>

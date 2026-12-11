@@ -83,6 +83,7 @@ class CDPClient:
         self._generation = 0   # 连接代际:旧 reader 退出不得污染新连接状态
         self._dead = False     # 当前代际连接是否已断
         self._pointer_held = False  # 画面拖动期间是否处于按下状态(决定 buttons 位掩码)
+        self._user_agent = None  # 待应用到各页面会话的 UA(页面级设置)
         self._conn_lock = asyncio.Lock()  # 串行化重连,避免并发双连接
 
     async def connect(self) -> None:
@@ -196,9 +197,29 @@ class CDPClient:
         return r.get("targetInfos", [])
 
     async def set_user_agent(self, ua: str) -> None:
-        """覆盖 UA:去掉 HeadlessChrome 标记,降低被误判为自动化脚本的概率。"""
-        await self.send("Network.setUserAgentOverride", {"userAgent": ua})
+        """设置 UA(去掉 Headless 标记,降低正常浏览被误判为脚本的概率)。
 
+        关键:`Network.setUserAgentOverride` 是**页面级**方法。发给浏览器级目标会返回
+        -32601(wasn't found),而此前异常被 except 静默吞掉 —— 也就是"UA 已生效"是假的。
+        因此只记录目标 UA,并在每次 attach 到页面会话时应用,已有会话立即补设。
+        """
+        self._user_agent = ua or None
+        for sid in list(self._sessions.values()):
+            try:
+                await self.send("Network.setUserAgentOverride",
+                                {"userAgent": self._user_agent}, session_id=sid, timeout=8)
+            except Exception as e:
+                log.warning("对已有会话设置 UA 失败: %s", e)
+
+    async def _apply_user_agent(self, session_id: str) -> None:
+        """对新建立的页面会话应用已记录的 UA。"""
+        if not self._user_agent:
+            return
+        try:
+            await self.send("Network.setUserAgentOverride",
+                            {"userAgent": self._user_agent}, session_id=session_id, timeout=8)
+        except Exception as e:
+            log.warning("会话内设置 UA 失败(将以原始 UA 运行): %s", e)
     async def close_browser(self) -> None:
         """通过 CDP 优雅关闭整个浏览器(Windows 启动器交接场景的可靠停止方式)。"""
         try:
@@ -225,6 +246,7 @@ class CDPClient:
         r = await self.send("Target.attachToTarget", {"targetId": target_id, "flatten": True})
         sid = r["sessionId"]
         self._sessions[target_id] = sid
+        await self._apply_user_agent(sid)   # UA 必须在页面会话内设置才有效
         return sid
 
     def invalidate_sessions(self) -> None:
