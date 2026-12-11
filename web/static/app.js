@@ -1302,6 +1302,33 @@ async function loadCaptureCard() {
         </div>
       </div>
 
+      <div class="block-title">自动搜索采集</div>
+      <div class="notice-box">
+        <strong>程序负责搜索与翻页,登录和验证码由你完成。</strong>
+        程序打开的是你自己搜索后也会得到的地址,并靠滚动触发下一页;
+        不构造站内接口请求、不读 Cookie。未登录时能拿到岗位与公司信息,
+        但<strong>薪资字段为空</strong>——要薪资请先在实时画面里登录。
+      </div>
+      <div class="field-grid">
+        <div class="field"><label for="acPlatform">平台</label>
+          <select id="acPlatform">
+            <option value="boss">BOSS直聘</option>
+            <option value="zhaopin">智联招聘</option>
+            <option value="yupao">鱼泡直聘</option>
+          </select></div>
+        <div class="field"><label for="acKeyword">关键词</label>
+          <input type="text" id="acKeyword" placeholder="例如:Agent 产品经理"/></div>
+        <div class="field"><label for="acCity">城市(可选)</label>
+          <input type="text" id="acCity" placeholder="内置:北上广深杭成汉苏宁西渝莞佛长郑津合青济甬"/></div>
+        <div class="field"><label for="acPages">滚动轮数(1-8)</label>
+          <input type="number" id="acPages" min="1" max="8" value="3"/></div>
+      </div>
+      <div class="row-actions" style="margin-top:var(--s3)">
+        <button class="btn btn-primary btn-sm" id="acRun">开始自动采集</button>
+        <span class="micro" id="acState">未开始</span>
+      </div>
+      <div id="acResult" style="margin-top:var(--s3)"></div>
+
       <div class="block-title">支持站点与授权状态</div>
       <div class="point-list">
         ${info.platforms.map((p) => `
@@ -1356,6 +1383,44 @@ async function loadCaptureCard() {
       document.getElementById("capText").value = "";
       document.getElementById("capUrl").value = "";
       document.getElementById("capPreviewBox").innerHTML = "";
+    };
+
+    // 自动搜索采集:后端会串起"旁听→搜索页→滚动→入库",耗时随滚动轮数增长
+    const acRun = document.getElementById("acRun");
+    if (acRun) acRun.onclick = async () => {
+      const st = document.getElementById("acState");
+      const out = document.getElementById("acResult");
+      const body = {
+        platform: document.getElementById("acPlatform").value,
+        keyword: document.getElementById("acKeyword").value.trim(),
+        city: document.getElementById("acCity").value.trim(),
+        pages: Number(document.getElementById("acPages").value) || 3,
+      };
+      if (body.keyword.length < 2) { toast("请填写搜索关键词"); return; }
+      acRun.disabled = true;
+      out.innerHTML = "";
+      st.textContent = "采集中(打开搜索页 → 逐轮滚动)…";
+      try {
+        const r = await api("POST", "/collect/auto", body);
+        st.textContent = `完成 · 命中 ${r.matched_responses || 0} 个响应 · 识别 ${r.collected} 条`;
+        out.innerHTML = `${r.need_login ? `<div class="callout warn" style="margin-bottom:var(--s3)">
+            <strong>当前未登录</strong>
+            <div class="micro" style="margin-top:4px">已入库的岗位<strong>没有薪资</strong>。
+            请在实时画面里登录 BOSS 后重新采集。</div></div>` : ""}
+          <div class="callout ok"><strong class="text-ok">新入库 ${r.imported} 条${r.skipped ? `,重复跳过 ${r.skipped} 条` : ""}</strong>
+            <div class="micro" style="margin-top:4px">依据:${esc(r.authorization_basis || "")}</div>
+            ${(r.errors || []).length ? `<div class="micro text-danger">${r.errors.map(esc).join(" · ")}</div>` : ""}
+            <div class="row-actions" style="margin-top:8px">
+              <button class="btn btn-primary btn-sm" onclick="renderPage('jobs')">去岗位发现</button>
+            </div></div>`;
+        if (r.imported) toast(`已采集入库 ${r.imported} 条`);
+      } catch (e) {
+        st.textContent = "失败";
+        out.innerHTML = `<div class="callout danger"><strong class="text-danger">采集失败</strong>
+          <div class="micro" style="margin-top:4px">${esc(e.message)}</div></div>`;
+      } finally {
+        acRun.disabled = false;
+      }
     };
     document.getElementById("capPreview").onclick = () => capturePreview(info.token);
   } catch (e) {

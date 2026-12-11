@@ -15,10 +15,17 @@ import time
 from fastapi import HTTPException, Request
 
 from ..security import audit, sanitizer
-from . import collector, guard
+from . import autosite, collector, guard
 from .cdp_client import _KEY_SPECS as _KEY_SPECS_PUBLIC
 
 log = logging.getLogger("jobpilot.browser.routes")
+
+from fastapi.responses import JSONResponse
+
+
+def _err(status: int, code: str, message: str) -> JSONResponse:
+    """统一错误响应结构(此前 routes 里直接用了未定义的 _err → NameError 变 500)。"""
+    return JSONResponse({"error_code": code, "message": message}, status_code=status)
 
 # 动作日志(内存环形,最近 100 条)
 _ACTION_LOG: list[dict] = []
@@ -199,6 +206,18 @@ def register(app, user_id_from_request, manager):
         audit.log_action(uid, "browser.guard.resolved", "browser_profile", host, actor="user")
         _log_action("guard.resolved", {"host": host}, True)
         return {"ok": True, "host": host, "note": "已恢复该站点的自动操作;若站点再次要求验证,将重新暂停。"}
+
+    @app.post("/api/v1/browser/probe")
+    async def browser_probe(request: Request, payload: dict):
+        """探测候选选择器是否存在/可见、中心坐标在哪(只读)。"""
+        sels = (payload or {}).get("selectors") or []
+        if not isinstance(sels, list) or not sels:
+            raise HTTPException(400, "selectors 必须是非空数组")
+        s, session_id, _ = await _page_session()
+        try:
+            return await s.cdp.probe(session_id, sels)
+        except (ValueError, TimeoutError, ConnectionError) as e:
+            raise HTTPException(502, f"探测失败: {e}")
 
     @app.post("/api/v1/browser/act/click")
     async def browser_act_click(request: Request, payload: dict):
@@ -554,6 +573,127 @@ def register(app, user_id_from_request, manager):
                 "label": collector.PLATFORMS[platform]["label"],
                 "note": "现在你在镜像里的搜索、筛选、翻页都会被动旁听;"
                         "应用不构造请求、不读 Cookie、不保存原始响应。"}
+
+    @app.post("/api/v1/collect/auto")
+    async def collect_auto(request: Request, payload: dict):
+        """程序负责搜索与翻页(滚动),登录与验证码仍由人完成。
+
+        流程:开启旁听 → 打开搜索结果页(用户自己搜索也会得到这个地址) →
+        反复滚动触发无限滚动接口 → 结束旁听并入库。
+        若检测到未登录或风控信号,立即停止并交还用户处理。
+        """
+        uid = user_id_from_request(request)
+        p = payload or {}
+        platform = p.get("platform") or "boss"
+        keyword = str(p.get("keyword") or "").strip()[:60]
+        city = str(p.get("city") or "").strip()
+        pages = min(max(int(p.get("pages", 3) or 3), 1), 8)
+        if platform not in autosite.PLATFORM_CONFIG:
+            raise HTTPException(400, f"不支持的平台: {platform}")
+        if len(keyword) < 2:
+            return _err(400, "BAD_PARAM", "请填写搜索关键词")
+        if _session["current"]:
+            raise HTTPException(409, "已有采集会话在进行中,请先结束")
+
+        url = autosite.build_url(platform, keyword, city, 1)
+        s = manager.session_cdp()
+        s, sid, _page = await _page_session(check_guard=False)
+
+        # 1) 先开旁听,再导航(否则页面加载时的接口请求会漏掉)
+        sess = collector.CollectSession(platform, uid)
+        try:
+            await s.cdp.send("Network.enable", {}, session_id=sid, timeout=10)
+        except (ValueError, TimeoutError, ConnectionError) as e:
+            raise HTTPException(502, f"无法开启旁听: {e}")
+        pending: dict = {}
+
+        def on_response(params: dict) -> None:
+            rid = sess.on_response(params)
+            if rid:
+                pending[rid] = (params.get("response") or {}).get("url") or ""
+
+        def on_finished(params: dict) -> None:
+            rid = params.get("requestId")
+            if rid not in pending or not sess.active:
+                return
+            pending.pop(rid, None)
+            task = asyncio.create_task(_body_fetcher(rid))
+            task.add_done_callback(
+                lambda tt: sess.errors.append(f"取体任务异常: {tt.exception()}")
+                if not tt.cancelled() and tt.exception() else None)
+
+        s.cdp.on("Network.responseReceived", on_response)
+        s.cdp.on("Network.loadingFinished", on_finished)
+        _session.update({"current": sess, "cdp": s.cdp, "sid": sid,
+                         "handlers": {"Network.responseReceived": on_response,
+                                      "Network.loadingFinished": on_finished},
+                         "page_url": url})
+
+        steps: list[dict] = []
+        need_login = False
+        try:
+            # 2) 打开搜索结果页
+            await s.cdp.send("Page.navigate", {"url": url}, session_id=sid, timeout=25)
+            await asyncio.sleep(3.5)
+            steps.append({"step": "navigate", "url": url})
+
+            # 3) 登录态检测:命中登录入口即交还用户
+            probe = await s.cdp.probe(sid, autosite.PLATFORM_CONFIG[platform]["login_markers"]
+                                      + autosite.PLATFORM_CONFIG[platform]["cards"])
+            found = {it["sel"]: it for it in probe.get("out", [])}
+            logged_in = not any(found.get(m, {}).get("visible") for m in
+                                autosite.PLATFORM_CONFIG[platform]["login_markers"])
+            cards = found.get(autosite.PLATFORM_CONFIG[platform]["cards"][0], {}).get("total", 0)
+            steps.append({"step": "probe", "logged_in": logged_in, "cards": cards,
+                          "page_title": probe.get("title", "")[:60]})
+            if not logged_in:
+                # 未登录不再提前 return:已旁听到的岗位照样入库(实测无登录也能拿到
+                # 标题/公司/城市/行业/规模,只是 salaryDesc 为空),同时告知需要登录
+                need_login = True
+                sess.active = False
+                steps.append({"step": "need_login",
+                              "note": "未登录:薪资字段为空,其余字段仍可采集"})
+
+            # 4) 滚动触发无限滚动(实测 BOSS 无分页控件)
+            for i in range(pages):
+                if not sess.active:
+                    steps.append({"step": "stop", "reason": "会话已停止(可能命中风控信号)"})
+                    break
+                await s.cdp.scroll_to(sid, (i + 1) * 1400)
+                await asyncio.sleep(2.2)
+                steps.append({"step": f"scroll{i + 1}",
+                              "matched": sess.matched, "collected": len(sess.items)})
+        except (ValueError, TimeoutError, ConnectionError) as e:
+            sess.errors.append(f"自动采集中断: {type(e).__name__} {e}")
+        finally:
+            # 释放旁听与会话:无论成功、未登录还是异常,都必须归还,否则后续调用 409
+            for event in ("Network.responseReceived", "Network.loadingFinished"):
+                h = _session.get("handlers", {}).get(event)
+                if h is not None:
+                    try:
+                        s.cdp._event_handlers.get(event, []).remove(h)
+                    except (ValueError, KeyError):
+                        pass
+            try:
+                await s.cdp.send("Network.disable", {}, session_id=sid, timeout=8)
+            except (ValueError, TimeoutError, ConnectionError):
+                pass
+            _session.update({"current": None, "cdp": None, "sid": None, "handlers": {}})
+
+        sess.active = False
+        result = collector.import_items(uid, sess.platform, sess.items, url)
+        audit.log_action(uid, "browser.collect.auto", "browser_profile", platform,
+                         detail=f"kw={keyword} city={city} pages={pages} "
+                                f"collected={len(sess.items)} imported={result['imported']}",
+                         actor="user")
+        _log_action("collect.auto", {"platform": platform, "keyword": keyword,
+                                     "imported": result["imported"]}, True)
+        return {"ok": not need_login, "platform": platform, "keyword": keyword,
+                "logged_in": logged_in, "need_login": need_login, "steps": steps,
+                "matched_responses": sess.matched, "collected": len(sess.items),
+                **result, "errors": sess.errors[-3:],
+                "authorization_basis": "用户本人登录会话下的主动采集;平台协议禁止自动化访问,"
+                                       "风险由用户确认承担;仅存岗位公开信息,不存凭证"}
 
     @app.get("/api/v1/collect/state")
     def collect_state(request: Request):

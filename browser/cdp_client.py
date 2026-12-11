@@ -481,6 +481,52 @@ class CDPClient:
 
         return self._PLACEHOLDER_RE.sub(repl, tmpl)
 
+    _PROBE_TMPL = (
+        "(() => { const out = [];"
+        " for (const sel of __SELS__) {"
+        "   let nodes = [];"
+        "   try { nodes = Array.from(document.querySelectorAll(sel)); } catch (e) { nodes = []; }"
+        "   const vis = nodes.filter(n => {"
+        "     const r = n.getBoundingClientRect();"
+        "     const cs = getComputedStyle(n);"
+        "     return r.width > 1 && r.height > 1 && cs.visibility !== 'hidden' && cs.display !== 'none';"
+        "   });"
+        "   const el = vis[0] || nodes[0] || null;"
+        "   const r = el ? el.getBoundingClientRect() : null;"
+        "   out.push({ sel, total: nodes.length, visible: vis.length,"
+        "     x: r ? Math.round(r.x + r.width / 2) : null,"
+        "     y: r ? Math.round(r.y + r.height / 2) : null,"
+        "     w: r ? Math.round(r.width) : null, h: r ? Math.round(r.height) : null,"
+        "     tag: el ? el.tagName : null,"
+        "     ph: el ? String(el.placeholder || '').slice(0, 40) : '' });"
+        " }"
+        " return JSON.stringify({ url: location.href, title: document.title || '', out }); })()"
+    )
+
+    async def probe(self, session_id: str, selectors: list) -> dict:
+        """探测候选选择器:是否存在、是否可见、中心坐标在哪。
+
+        用途:让"自动搜索"不依赖我硬猜的选择器 —— 由程序自己找出页面上的搜索框与
+        下一页按钮。只读,不修改页面。
+        替换方式:单次 replace,值整体是 JSON 数组,不存在"先插入的内容被后续
+        占位符替换改写"的注入问题(那正是 _build_eval 修过的坑)。
+        """
+        if not isinstance(selectors, (list, tuple)) or not selectors:
+            raise ValueError("selectors 必须是非空数组")
+        if len(selectors) > 40:
+            raise ValueError("一次最多探测 40 个选择器")
+        clean = [s for s in selectors if isinstance(s, str) and 0 < len(s) <= 200]
+        if not clean:
+            raise ValueError("选择器不合法")
+        expr = self._PROBE_TMPL.replace("__SELS__", json.dumps(clean, ensure_ascii=False))
+        r = await self.send("Runtime.evaluate", {"expression": expr, "returnByValue": True},
+                            session_id=session_id, timeout=10)
+        raw = r.get("result", {}).get("value")
+        try:
+            return json.loads(raw) if raw else {"url": "", "title": "", "out": []}
+        except json.JSONDecodeError:
+            return {"url": "", "title": "", "out": []}
+
     async def click(self, session_id: str, selector: str) -> dict:
         """点击页面元素:固定审核模板 + 参数化 selector(Web 面板同步到网页点击)。"""
         if not isinstance(selector, str) or len(selector) > 300:
