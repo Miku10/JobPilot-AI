@@ -101,6 +101,21 @@ def delete_profile(profile_id: str, user_id: str) -> dict:
 
 
 # 蓝领工种/证书线索(用于自动判定职业类型)
+def _exp_entry(e):
+    """把解析出的经历条目规整为画像存储结构(兼容旧的纯字符串格式)。"""
+    if isinstance(e, dict):
+        return {
+            "kind": e.get("kind") or "work",
+            "period": e.get("period") or "",
+            "org": e.get("org") or "",
+            "role": e.get("role") or "",
+            "text": " ".join(x for x in (e.get("org"), e.get("role"), e.get("period")) if x),
+            "details": (e.get("details") or [])[:6],
+        }
+    return {"kind": "work", "period": "", "org": str(e)[:80], "role": "",
+            "text": str(e)[:120], "details": []}
+
+
 _BLUE_HINTS = ("电工", "焊工", "木工", "瓦工", "叉车", "起重", "维修", "搬运", "司机",
                "普工", "学徒", "保安", "保洁", "安装", "工地", "车间")
 
@@ -122,8 +137,17 @@ def draft_from_resume(user_id: str) -> dict:
     certs = [c for c in (vals.get("certificates") or []) if isinstance(c, str)]
     skills = list(dict.fromkeys(parsed_skills + certs))
 
-    blob = " ".join(skills + [str(x) for x in (vals.get("experience") or [])]
-                    + [str(vals.get("expected_salary") or "")])
+    def _exp_text(x):
+        """经历条目可能是结构化 dict 或旧格式字符串,统一成一行文本。"""
+        if isinstance(x, dict):
+            return " ".join(str(x.get(k) or "") for k in ("org", "role", "period"))
+        return str(x)
+
+    exp_items = vals.get("experience") or []
+    # 蓝领判定只看"工作/项目"条目,不看教育经历
+    job_blob = " ".join(_exp_text(x) for x in exp_items
+                        if not (isinstance(x, dict) and x.get("kind") == "education"))
+    blob = " ".join(skills + [job_blob, str(vals.get("expected_salary") or "")])
     is_blue = latest.get("resume_profile_type") == "blue_collar" or any(h in blob for h in _BLUE_HINTS)
     profile_type = "blue_collar" if is_blue else "white_collar"
 
@@ -131,8 +155,15 @@ def draft_from_resume(user_id: str) -> dict:
     cities = [c for c in re.split(r"[,，/、;；\s]+", city_raw) if c]
     salary = job_service.parse_salary_text(str(vals.get("expected_salary") or ""))
 
-    title_bits = [cities[0] if cities else "", skills[0] if skills else "求职目标"]
-    title = " ".join(t for t in title_bits if t).strip() or "我的求职目标"
+    # 优先级:简历写明的意向岗位 > 城市+首个技能 > 兜底
+    role_hint = str(vals.get("target_role") or "").strip()
+    if role_hint:
+        city0 = cities[0] if cities else ""
+        title = f"{city0} {role_hint}".strip() if city0 and city0 not in role_hint else role_hint
+    else:
+        title_bits = [cities[0] if cities else "", skills[0] if skills else "求职目标"]
+        title = " ".join(t for t in title_bits if t).strip() or "我的求职目标"
+    title = title[:60]
 
     summary_bits = []
     if vals.get("name"):
@@ -166,7 +197,7 @@ def draft_from_resume(user_id: str) -> dict:
         "summary": " · ".join(summary_bits),
         "skills": skills,
         "certificates": [{"name": c, "status": "用户上传,未官方验真"} for c in certs],
-        "experience": [{"text": str(e)} for e in (vals.get("experience") or [])],
+        "experience": [_exp_entry(e) for e in (vals.get("experience") or [])],
         "education": [{"level": str(vals.get("education"))}] if vals.get("education") else [],
         "preferences": {
             "cities": cities,

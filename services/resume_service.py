@@ -48,14 +48,105 @@ def _extract_text(file_path: Path, ext: str) -> str:
         return "\n".join(pages)
     if ext == ".docx":
         import docx
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
 
         document = docx.Document(str(file_path))
-        parts = [p.text for p in document.paragraphs if p.text.strip()]
-        for table in document.tables:
-            for row in table.rows:
-                parts.append(" | ".join(c.text.strip() for c in row.cells if c.text.strip()))
+        # 关键:按 body 子元素的**文档顺序**遍历。此前"先全部段落、再全部表格",
+        # 导致放在表格/文本框里的抬头(姓名、联系方式)被排到文末,
+        # "第一行=姓名"的启发式于是抓到了正文里的「核心优势」。
+        parts = []
+        for child in document.element.body.iterchildren():
+            tag = child.tag.split("}")[-1]
+            if tag == "p":
+                txt = Paragraph(child, document).text.strip()
+                if txt:
+                    parts.append(txt)
+            elif tag == "tbl":
+                for row in Table(child, document).rows:
+                    cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                    if cells:
+                        parts.append(" | ".join(cells))
         return "\n".join(parts)
     raise ValueError(f"不支持的扩展名 {ext}")
+
+
+# ─────────────────────────── 经历分段解析 ───────────────────────────
+# 简历里的经历是"一段一段"的结构:小节标题 + 时间段行 + 若干描述行。
+# 此前只按关键词抓单行,既丢了职责描述,也把教育经历混成了工作。
+_SECTION_KINDS = {
+    "项目经历": "project", "项目经验": "project", "主要项目": "project",
+    "工作经历": "work", "工作经验": "work", "职业经历": "work", "任职经历": "work",
+    "实习经历": "internship", "校园经历": "campus",
+    "教育背景": "education", "教育经历": "education", "学习经历": "education",
+}
+# 注意:必须用 (?:a|b) 选择组。此前误写成字符类 [a|b],
+# 它匹配的是"单个字符或 |",导致小节标题永远识别不出,所有经历都被记成 work。
+_SECTION_RE = re.compile(
+    r"^((" + "|".join(_SECTION_KINDS) + r"))\s*$")
+_PERIOD_RE = re.compile(
+    r"(20\d{2}\s*[.\-/年]\s*\d{1,2}\s*月?\s*(?:[-–—~至到]|到)\s*"
+    r"(?:20\d{2}\s*[.\-/年]?\s*\d{0,2}\s*月?|至今|今|现在))")
+_ORG_RE = re.compile(
+    r"([\u4e00-\u9fa5A-Za-z0-9（）()·&/\s]{2,40}?"
+    r"(?:有限公司|股份有限公司|集团|公司|大学|学院|事业部|研究院|研究所|中心|银行|事务所))")
+_ROLE_RE = re.compile(
+    r"(工程师|开发|架构师|运维|交付|设计师|产品经理|项目经理|分析师|顾问|技术员|领班|班长|师傅|专员|主管|经理)")
+# 明显不是姓名的行(小节标题/字段标签)
+_NOT_NAME = re.compile(
+    r"^(核心优势|个人总结|自我评价|技能|项目|工作|教育|实习|校园|基本信息|联系方式|"
+    r"意向|求职|证书|荣誉|其他|概述)|^[\u4e00-\u9fa5]{2,6}[:：]$")
+
+
+def _split_exp_entries(lines):
+    """把简历正文切成结构化经历条目。
+
+    返回 [{kind, period, org, role, details}, ...];kind 为 project/work/education 等。
+    """
+    entries = []
+    kind = "work"          # 未进入任何小节时的默认
+    cur = None
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        head = _SECTION_RE.match(s)
+        if head:
+            kind = _SECTION_KINDS[head.group(1)]
+            cur = None
+            continue
+        pm = _PERIOD_RE.search(s)
+        if pm:
+            # 过滤"男 | 26 岁 | 3 年+ 工作经验(2023.5 至今)"这类个人信息行:
+            # 它们含时间段但不是经历条目,判断依据是同段里出现性别/年龄/年限标签
+            if re.search(r"(男|女)\s*\||\d+\s*岁|年\+?\s*工作经验", s):
+                continue
+            period = pm.group(1).strip()
+            rest = (s[:pm.start()] + " " + s[pm.end():]).strip(" -–—|·	")
+            cur = {"kind": kind, "period": period, "org": "", "role": "", "details": []}
+            om = _ORG_RE.search(rest)
+            if om:
+                cur["org"] = om.group(1).strip()
+                tail = rest[om.end():].strip(" -–—|·	,，")
+                if tail and _ROLE_RE.search(tail):
+                    cur["role"] = tail[:40]
+            elif rest:
+                # 形如「2025.05 - 至今智能工单 Agent 系统」:时间段后直接是名称
+                guess = rest.strip()
+                if _ROLE_RE.search(guess):
+                    cur["role"] = guess[:40]
+                else:
+                    cur["org"] = guess[:40]
+            entries.append(cur)
+            continue
+        if cur is not None and len(cur["details"]) < 12:
+            if _ROLE_RE.search(s) and not cur["role"] and len(s) <= 30:
+                cur["role"] = s[:40]
+            else:
+                cur["details"].append(s[:200])
+    for e in entries:
+        e["details"] = e["details"][:12]
+    return entries
 
 
 def _confidence(evidence: str | None) -> float:
@@ -80,11 +171,20 @@ def parse_resume_text(text: str) -> dict:
             "review_status": "confirmed" if c >= 0.85 else "needs_review",
         }
 
-    # 姓名:第一行短中文(不含联系方式)
-    if lines:
-        first = lines[0]
-        if 2 <= len(first) <= 12 and not sanitizer.PHONE_RE.search(first) and "@" not in first:
-            put("name", first, f"第1行: {first}", 0.55)
+    # 姓名:在前 10 行里找"像人名"的短中文行,跳过小节标题与字段标签
+    # (此前直接取第一行,遇到表头在表格里的简历就会把「核心优势」当姓名)
+    for idx, cand in enumerate(lines[:10]):
+        c = cand.strip()
+        if not (2 <= len(c) <= 4):
+            continue
+        if not re.fullmatch(r"[\u4e00-\u9fa5·]{2,4}", c):
+            continue
+        if _NOT_NAME.search(c) or sanitizer.PHONE_RE.search(c) or "@" in c:
+            continue
+        if re.search(r"(优势|总结|评价|经历|背景|技能|证书|意向|信息|方式)", c):
+            continue
+        put("name", c, f"第{idx + 1}行: {c}", 0.75)
+        break
 
     m = sanitizer.PHONE_RE.search(text)
     if m:
@@ -105,21 +205,43 @@ def parse_resume_text(text: str) -> dict:
     certs = sorted(set(CERT_PATTERNS.findall(text)))
     put("certificates", certs, "证书词表匹配", 0.85 if certs else None)
 
-    # 工作经历:按"公司/任职/项目"关键词行
-    exp_lines = [
-        l for l in lines
-        if re.search(r"(公司|科技|有限|集团|事业部|项目部|工程队|任职|工作于)", l) and len(l) < 60
-    ][:8]
-    if exp_lines:
-        put("experience", exp_lines, "经历关键词行", 0.5)
+    # 经历:按小节 + 时间段分段解析,保留职责描述与角色
+    entries = _split_exp_entries(lines)
+    if entries:
+        put("experience", entries,
+            f"分段解析出 {len(entries)} 段(项目 {sum(1 for e in entries if e['kind']=='project')} / "
+            f"工作 {sum(1 for e in entries if e['kind'] in ('work','internship'))} / "
+            f"教育 {sum(1 for e in entries if e['kind']=='education')})", 0.75)
 
-    # 期望:城市/薪资
-    m = re.search(r"(期望(?:城市|地点)[:：]?\s*([\u4e00-\u9fa5]{2,8}))", text)
+    # 期望城市:覆盖「求职意向:长沙市(…)」「意向城市」「期望工作地」等真实写法
+    # 先剔除括号内的补充说明(如"可接受出差与驻场"),否则会把说明当成城市名
+    city_line = re.sub(r"[（(][^）)]*[)）]", "", text)
+    for pat in (r"(?:求职意向|意向城市|期望城市|期望地点|意向工作地)\s*[:：]?\s*"
+                r"([\u4e00-\u9fa5]{2,6}?)市",
+                r"(?:求职意向|意向城市|期望城市)\s*[:：]?\s*([\u4e00-\u9fa5]{2,6})",
+                r"(?:在|到)\s*([\u4e00-\u9fa5]{2,6})\s*(?:工作|就业)"):
+        m = re.search(pat, city_line)
+        if m:
+            city = m.group(1).strip("市省 ")
+            if city and not re.search(r"(社招|应届|全职|兼职|出差|驻场)", city):
+                put("expected_city", city + "市", m.group(0)[:40], 0.8)
+                break
+
+    # 意向岗位:简历里通常直接写明,应优先于"城市+技能拼接"作为画像名称
+    m = re.search(r"(?:意向岗位|目标岗位|求职岗位|应聘岗位)\s*[:：]?\s*([^\n|]{2,40})", city_line)
     if m:
-        put("expected_city", m.group(2), m.group(1), 0.7)
-    m = re.search(r"(期望薪资[:：]?\s*([\d.]+\s*[Kk万千]?-?[\d.]*\s*[Kk万千]?[元]?\s*[/每]?\s*[日天月年]?))", text)
+        role = re.sub(r"[（(][^）)]*[)）]", "", m.group(1)).strip(" -–—/、,，")
+        if role and not re.search(r"^\d", role):
+            put("target_role", role[:40], m.group(0)[:40], 0.9)
+
+    # 期望薪资:支持 12000~15000 元/月、22K-32K、400-500 元/天
+    # 此前用 [^\n]{0,6} 连接标签与数值,贪婪匹配会吃掉数字前几位(12000→0)
+    sal_pat = (r"(?:期望薪资|期望月薪|薪资要求|月薪|期望薪酬)\s*[:：]?\s*"
+               r"([\d.]+\s*[Kk万千]?\s*(?:[-–—~至到]+)\s*[\d.]*\s*[Kk万千]?"
+               r"(?:\s*元)?(?:\s*[/每]\s*[日天月年])?)")
+    m = re.search(sal_pat, text)
     if m:
-        put("expected_salary", m.group(2).strip(), m.group(1), 0.7)
+        put("expected_salary", re.sub(r"\s+", "", m.group(1)), m.group(0)[:40], 0.85)
 
     low = [k for k, v in fields.items() if v["review_status"] == "needs_review"]
     status = "needs_review" if low or not fields else "parsed"
@@ -239,7 +361,7 @@ def field_meta(latest: dict | None, key: str) -> dict:
 # 可人工修正的字段白名单(避免任意键写入 parsed_json)
 _EDITABLE_FIELDS = {
     "name", "phone", "email", "education", "skills", "certificates",
-    "experience", "expected_city", "expected_salary",
+    "experience", "expected_city", "expected_salary", "target_role",
 }
 
 # 列表等批量场景默认遮蔽的敏感字段

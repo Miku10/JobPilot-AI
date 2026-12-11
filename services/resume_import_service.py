@@ -59,10 +59,31 @@ def import_skills_from_resume(user_id: str, resume_version_id: str | None = None
 
 # ------------------------------------------------------------------ 事实
 _FACT_FIELDS = (
-    ("experience", "work"),
+    ("experience", "work"),          # 实际类型按条目 kind 细分
     ("certificates", "certificate"),
     ("education", "user_note"),
 )
+
+# 经历条目 kind → 事实类型(教育不能混进工作经历)
+_KIND_TO_FACT = {
+    "project": "project",
+    "work": "work",
+    "internship": "work",
+    "campus": "responsibility",
+    "education": "user_note",
+}
+
+
+def _fact_content(item) -> tuple[str, str]:
+    """返回 (fact_type, content)。结构化条目带组织/角色/时间与描述摘要。"""
+    if isinstance(item, dict):
+        ftype = _KIND_TO_FACT.get(item.get("kind") or "work", "work")
+        head = " · ".join(x for x in (item.get("period"), item.get("org"), item.get("role")) if x)
+        details = [d for d in (item.get("details") or []) if d]
+        body = ";".join(details[:3])
+        content = f"{head}｜{body}" if head and body else (head or body)
+        return ftype, content[:500]
+    return "work", str(item)[:500]
 
 
 def import_facts_from_resume(user_id: str, resume_version_id: str | None = None) -> dict:
@@ -77,12 +98,13 @@ def import_facts_from_resume(user_id: str, resume_version_id: str | None = None)
     created, skipped = [], []
 
     with database.tx(immediate=True) as tx:
-        for field, fact_type in _FACT_FIELDS:
+        for field, default_type in _FACT_FIELDS:
             items = vals.get(field) or []
             if isinstance(items, str):
                 items = [items]
             for idx, item in enumerate(items):
-                content = str(item).strip()
+                fact_type, content = _fact_content(item) if field == "experience" \
+                    else (default_type, str(item).strip())
                 if not content:
                     continue
                 ref = f"resume:{latest['version_id']}:{field}:{idx}"
