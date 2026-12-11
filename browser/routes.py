@@ -8,15 +8,26 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import time
 
 from fastapi import HTTPException, Request
 
 from ..security import audit, sanitizer
-from . import guard
+from . import collector, guard
+from .cdp_client import _KEY_SPECS as _KEY_SPECS_PUBLIC
+
+log = logging.getLogger("jobpilot.browser.routes")
 
 # 动作日志(内存环形,最近 100 条)
 _ACTION_LOG: list[dict] = []
+_FRAME_RESET: list = [None]  # register() 注入帧缓存清理函数
+
+def _frame_reset() -> None:
+    """浏览器启停后清掉帧缓存,避免沿用失效的 sessionId。"""
+    if _FRAME_RESET[0]:
+        _FRAME_RESET[0]()
 
 
 def _log_action(kind: str, detail: dict, ok: bool, error: str | None = None) -> dict:
@@ -67,6 +78,7 @@ def register(app, user_id_from_request, manager):
             raise HTTPException(500, f"浏览器启动失败: {e}")
         except TimeoutError as e:
             raise HTTPException(504, str(e))
+        _frame_reset()
         _log_action("start", {"headless": True}, True)
         return result
 
@@ -74,6 +86,7 @@ def register(app, user_id_from_request, manager):
     async def browser_stop(request: Request):
         uid = user_id_from_request(request)
         r = manager.stop(uid)
+        _frame_reset()
         _log_action("stop", {}, True)
         return r
 
@@ -271,6 +284,21 @@ def register(app, user_id_from_request, manager):
         return {"actions": list(reversed(_ACTION_LOG)), "total": len(_ACTION_LOG)}
 
     # ---- 实时画面 ----
+    # 帧缓存:此前每帧要 5 次 CDP 往返(targets + attach 探活 + viewport + 截图 + 页面信息),
+    # 帧率只能压在 ~900ms,登录与拖滑块时感觉"点了没反应"。
+    # 现在稳态每帧只做 1 次截图:会话/视口/页面信息按帧数节流刷新,失败再回落到完整路径。
+    def _clear_frame_cache() -> None:
+        _frame["n"] = 0
+        _frame["target_id"] = None
+        _frame["session_id"] = None
+        _frame["viewport"] = {}
+        _frame["url"] = ""
+        _frame["title"] = ""
+
+    _frame = {"n": 0, "target_id": None, "session_id": None,
+              "viewport": {}, "url": "", "title": ""}
+    _FRAME_RESET[0] = _clear_frame_cache
+
     @app.get("/api/v1/browser/screen")
     async def browser_screen(request: Request, quality: int = 60):
         """当前页面 JPEG 截图(base64);前端轮询实现准实时画面。
@@ -278,32 +306,54 @@ def register(app, user_id_from_request, manager):
         验证页不做特殊拦截:画面仍可查看,便于用户手动完成验证。
         """
         s = manager.session_cdp()
+        q = min(max(quality, 30), 85)
+        _frame["n"] += 1
+        n = _frame["n"]
+        need_scan = (n % 8 == 1) or _frame["session_id"] is None
         try:
-            targets = await s.cdp.targets()
+            if need_scan:
+                targets = await s.cdp.targets()
+                pages = [t for t in targets if t.get("type") == "page"]
+                page = next((t for t in pages if t.get("url") not in ("about:blank", "")),
+                            pages[0] if pages else None)
+                if not page:
+                    raise HTTPException(400, "没有可截取的页面")
+                if page["targetId"] != _frame["target_id"]:
+                    _frame["target_id"] = page["targetId"]
+                    _frame["session_id"] = None      # 换页面后旧会话作废
+                if _frame["session_id"] is None:
+                    _frame["session_id"] = await s.cdp.attach(page["targetId"])
+                sid = _frame["session_id"]
+            else:
+                sid = _frame["session_id"]
+
+            if n % 8 == 1 or not _frame["viewport"]:
+                _frame["viewport"] = await s.cdp.viewport(sid)
+            data = await s.cdp.screenshot(sid, quality=q)
+            if n % 5 == 1:
+                url, title = await guard.current_page_info(s.cdp, sid)
+                _frame["url"], _frame["title"] = url, title
+        except HTTPException:
+            raise
         except (ValueError, TimeoutError, ConnectionError) as e:
-            raise HTTPException(502, f"CDP 调用失败: {e}")
-        pages = [t for t in targets if t.get("type") == "page"]
-        page = next((t for t in pages if t.get("url") not in ("about:blank", "")), pages[0] if pages else None)
-        if not page:
-            raise HTTPException(400, "没有可截取的页面")
-        try:
-            session_id = await s.cdp.attach(page["targetId"])
-            vp = await s.cdp.viewport(session_id)
-            data = await s.cdp.screenshot(session_id, quality=min(max(quality, 30), 85))
-            url, title = await guard.current_page_info(s.cdp, session_id)
-        except (ValueError, TimeoutError, ConnectionError) as e:
+            # 会话可能因导航/进程切换失效:清缓存,下一帧走完整路径
+            _frame["session_id"] = None
+            _frame["target_id"] = None
+            _frame["viewport"] = {}
             raise HTTPException(502, f"截图失败: {e}")
-        host = guard.host_of(url or page.get("url") or "")
+
+        url, title = _frame["url"], _frame["title"]
+        host = guard.host_of(url or "")
         blocked = guard.blocked(host)
         if guard.check_page(host, url, title):
             blocked = guard.blocked(host)
             _log_action("guard.block", {"host": host, "url": url[:120]}, False, "NEED_USER_VERIFICATION")
         return {"ok": True, "image": f"data:image/jpeg;base64,{data}",
-                "viewport": vp, "page_url": url or page.get("url"),
-                "page_title": title or page.get("title"),
+                "viewport": _frame["viewport"], "page_url": url,
+                "page_title": title,
                 "need_verification": bool(blocked),
-                "verification_hint": ("站点要求人工验证:请在画面中手动完成,然后点“我已完成验证”恢复自动操作。"
-                                      if blocked else None)}
+                "verification_hint": ("站点要求人工验证:请在画面中手动完成(可直接按住拖动),"
+                                      "完成后点“我已完成验证”恢复自动操作。" if blocked else None)}
 
     @app.post("/api/v1/browser/screen/click")
     async def browser_screen_click(request: Request, payload: dict):
@@ -393,6 +443,169 @@ def register(app, user_id_from_request, manager):
         if phase in ("down", "up"):
             _log_action(f"screen.pointer.{phase}", {"x": x, "y": y}, True)
         return {"ok": True}
+
+    @app.post("/api/v1/browser/screen/key")
+    async def browser_screen_key(request: Request, payload: dict):
+        """发送控制键(Enter/Tab/Backspace/Escape/方向键),用于登录表单。"""
+        uid = user_id_from_request(request)
+        key = payload.get("key") or ""
+        if key not in _KEY_SPECS_PUBLIC:
+            raise HTTPException(400, f"不支持的按键,允许: {', '.join(sorted(_KEY_SPECS_PUBLIC))}")
+        s, session_id, _ = await _page_session(check_guard=False)
+        try:
+            await s.cdp.press_key(session_id, key)
+        except (ValueError, TimeoutError, ConnectionError) as e:
+            raise HTTPException(502, f"按键失败: {e}")
+        _log_action("screen.key", {"key": key}, True)
+        audit.log_action(uid, "browser.screen.key", "browser_profile", s.profile_id,
+                         detail=f"key={key}", actor="user")
+        return {"ok": True, "key": key}
+
+    # ---- 采集会话(被动旁听页面自身发出的岗位接口) ----
+    _session = {"current": None, "cdp": None, "sid": None, "handlers": {}, "page_url": ""}
+
+    async def _body_fetcher(request_id: str) -> None:
+        sess = _session.get("current")
+        if not sess or not sess.active:
+            return
+        cdp, sid = _session.get("cdp"), _session.get("sid")
+        if not cdp or not sid:
+            return
+        try:
+            r = await cdp.send("Network.getResponseBody", {"requestId": request_id},
+                               session_id=sid, timeout=12)
+        except Exception as e:
+            # CDP 协议错误抛的是 RuntimeError,此前只 catch 三种 → 异常逃进
+            # 孤儿 task 被静默丢弃,表现为"命中了但一条也没解析"。
+            sess.errors.append(f"读取响应体失败: {type(e).__name__} {e}")
+            _log_action("collect.body.fail", {"req": request_id}, False, str(e)[:120])
+            return
+        if r.get("base64Encoded"):
+            import base64
+            try:
+                body = base64.b64decode(r.get("body") or "").decode("utf-8", "replace")
+            except Exception:
+                return
+        else:
+            body = r.get("body") or ""
+        risk = sess.risk_signal(body)
+        if risk:
+            sess.active = False
+            sess.errors.append(risk)
+            _log_action("collect.risk", {"platform": sess.platform}, False, risk[:120])
+            return
+        sess.ingest_body(body)
+
+    @app.post("/api/v1/collect/start")
+    async def collect_start(request: Request, payload: dict):
+        """开始采集会话:此后只旁听该平台岗位接口的响应,不注入任何请求。"""
+        uid = user_id_from_request(request)
+        platform = (payload or {}).get("platform") or "boss"
+        if platform not in collector.PLATFORMS:
+            raise HTTPException(400, f"不支持的平台: {platform}")
+        if _session["current"] and _session["current"].active:
+            raise HTTPException(409, "已有采集会话在进行中,请先结束")
+        s = manager.session_cdp()
+        s, sid, page = await _page_session(check_guard=False)
+        try:
+            await s.cdp.send("Network.enable", {}, session_id=sid, timeout=10)
+        except (ValueError, TimeoutError, ConnectionError) as e:
+            raise HTTPException(502, f"无法开启旁听: {e}")
+
+        sess = collector.CollectSession(platform, uid)
+
+        pending = {}   # requestId -> url:等 loadingFinished 再取体
+
+        def on_response(params: dict) -> None:
+            rid = sess.on_response(params)
+            if rid:
+                pending[rid] = (params.get("response") or {}).get("url") or ""
+
+        def on_finished(params: dict) -> None:
+            rid = params.get("requestId")
+            if rid not in pending:
+                return
+            pending.pop(rid, None)
+            if not sess.active:
+                return
+            task = asyncio.create_task(_body_fetcher(rid))
+            task.add_done_callback(
+                lambda tt: sess.errors.append(f"取体任务异常: {tt.exception()}")
+                if not tt.cancelled() and tt.exception() else None)
+
+        s.cdp.on("Network.responseReceived", on_response)
+        s.cdp.on("Network.loadingFinished", on_finished)
+        _session.update({"current": sess, "cdp": s.cdp, "sid": sid,
+                         "handlers": {"Network.responseReceived": on_response,
+                                      "Network.loadingFinished": on_finished},
+                         "page_url": page.get("url") or ""})
+        # 关键:搜索接口在页面加载时就已经发完,若"先导航后开启"会一条都听不到
+        # (实测 matched_responses=0)。开启会话时重放一次当前地址,让请求在监听状态下重新发出。
+        current = page.get("url") or ""
+        if current and current != "about:blank":
+            try:
+                await s.cdp.send("Page.navigate", {"url": current}, session_id=sid, timeout=20)
+            except (ValueError, TimeoutError, ConnectionError) as e:
+                log.warning("采集会话开启后的重放导航失败: %s", e)
+        audit.log_action(uid, "browser.collect.start", "browser_profile", s.profile_id,
+                         detail=f"platform={platform}", actor="user")
+        _log_action("collect.start", {"platform": platform}, True)
+        return {"ok": True, "platform": platform,
+                "label": collector.PLATFORMS[platform]["label"],
+                "note": "现在你在镜像里的搜索、筛选、翻页都会被动旁听;"
+                        "应用不构造请求、不读 Cookie、不保存原始响应。"}
+
+    @app.get("/api/v1/collect/state")
+    def collect_state(request: Request):
+        sess = _session["current"]
+        if not sess:
+            return {"active": False}
+        return {"active": sess.active, "platform": sess.platform,
+                "label": collector.PLATFORMS[sess.platform]["label"],
+                "matched_responses": sess.matched, "collected": len(sess.items),
+                "bodies_read": sess.bodies_ok, "lists_found": sess.lists_found,
+                "matched_urls": sess.matched_urls[:4],
+                "sample_raw": sess.sample_raw,
+                "seconds": round(time.time() - sess.started_at, 1),
+                "errors": sess.errors[-3:],
+                "items_preview": sess.items[:5]}
+
+    @app.post("/api/v1/collect/stop")
+    async def collect_stop(request: Request):
+        """结束采集会话:停止旁听,并把已采集岗位写入本机库。"""
+        uid = user_id_from_request(request)
+        sess = _session["current"]
+        if not sess:
+            raise HTTPException(400, "没有进行中的采集会话")
+        sess.active = False
+
+        cdp, sid = _session.get("cdp"), _session.get("sid")
+        for event in ("Network.responseReceived", "Network.loadingFinished"):
+            handler = _session.get("handlers", {}).get(event)
+            if cdp is not None and handler is not None:
+                try:
+                    cdp._event_handlers.get(event, []).remove(handler)
+                except (ValueError, KeyError):
+                    pass
+        if cdp is not None and sid is not None:
+            try:
+                await cdp.send("Network.disable", {}, session_id=sid, timeout=8)
+            except (ValueError, TimeoutError, ConnectionError) as e:
+                log.debug("关闭旁听失败(会话可能已失效): %s", e)
+
+        result = collector.import_items(uid, sess.platform, sess.items,
+                                        _session.get("page_url") or "")
+        _session.update({"current": None, "cdp": None, "sid": None, "handlers": {}})
+        audit.log_action(uid, "browser.collect.stop", "browser_profile", sess.platform,
+                         detail=f"collected={len(sess.items)} imported={result['imported']}",
+                         actor="user")
+        _log_action("collect.stop", {"platform": sess.platform,
+                                     "imported": result["imported"]}, True)
+        return {"ok": True, "platform": sess.platform,
+                "collected": len(sess.items), **result,
+                "errors": sess.errors[-3:],
+                "authorization_basis": "用户本人登录会话下的主动采集;平台协议禁止自动化访问,"
+                                       "风险由用户确认承担;仅存岗位公开信息,不存凭证"}
 
     @app.post("/api/v1/browser/screen/type")
     async def browser_screen_type(request: Request, payload: dict):

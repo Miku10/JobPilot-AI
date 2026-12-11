@@ -38,6 +38,10 @@ ALLOWED_METHODS = {
     "Input.insertText",           # 受控:一次性写入文本(比逐字符快且稳定)
     "Runtime.evaluate",           # 仅限 browser_service/routes 审核过的固定模板
     "Network.setUserAgentOverride",  # 仅覆盖 UA:让"用户主动浏览"不被误判为机器人
+    # 采集会话专用:开启/关闭旁听 + 仅取命中平台岗位接口白名单的响应体
+    "Network.enable",
+    "Network.disable",
+    "Network.getResponseBody",
 }
 # 永久禁用(docs02 5.4)
 FORBIDDEN_PREFIXES = (
@@ -46,7 +50,33 @@ FORBIDDEN_PREFIXES = (
     "DOMStorage", "IndexedDB", "Database.",
 )
 # 例外:虽属禁用前缀,但单独审核通过且不触及凭证/响应体
-PREFIX_EXCEPTIONS = {"Network.setUserAgentOverride"}
+# Network.setUserAgentOverride:仅覆盖 UA(页面级),不读任何数据
+# Network.enable/disable:仅开启"旁听"事件流,本身不返回内容
+# Network.getResponseBody:仅在采集会话中、且 URL 命中平台岗位列表接口白名单时调用;
+#   由 collector 强制过滤,不读其他响应,不落盘原始响应体,绝不读取 Cookie/请求头。
+PREFIX_EXCEPTIONS = {
+    "Network.setUserAgentOverride",
+    "Network.enable",
+    "Network.disable",
+    "Network.getResponseBody",
+}
+
+
+# 控制键映射:仅这些固定按键可由面板触发(不开放任意键盘事件构造)
+_KEY_SPECS = {
+    "Enter": {"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13,
+              "nativeVirtualKeyCode": 13, "text": "\r"},
+    "Tab": {"key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9,
+            "nativeVirtualKeyCode": 9},
+    "Backspace": {"key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8,
+                  "nativeVirtualKeyCode": 8},
+    "Escape": {"key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27,
+               "nativeVirtualKeyCode": 27},
+    "ArrowDown": {"key": "ArrowDown", "code": "ArrowDown", "windowsVirtualKeyCode": 40,
+                  "nativeVirtualKeyCode": 40},
+    "ArrowUp": {"key": "ArrowUp", "code": "ArrowUp", "windowsVirtualKeyCode": 38,
+                "nativeVirtualKeyCode": 38},
+}
 
 
 def is_allowed(method: str) -> bool:
@@ -220,6 +250,17 @@ class CDPClient:
                             {"userAgent": self._user_agent}, session_id=session_id, timeout=8)
         except Exception as e:
             log.warning("会话内设置 UA 失败(将以原始 UA 运行): %s", e)
+    async def press_key(self, session_id: str, key: str) -> dict:
+        """发送单个控制键(登录表单需要 Enter/Tab,输入框需要 Backspace)。"""
+        spec = _KEY_SPECS.get(key)
+        if not spec:
+            raise ValueError(f"不支持的按键: {key}(允许 {', '.join(sorted(_KEY_SPECS))})")
+        await self.send("Input.dispatchKeyEvent",
+                        {"type": "keyDown", **spec}, session_id=session_id, timeout=6)
+        await self.send("Input.dispatchKeyEvent",
+                        {"type": "keyUp", **spec}, session_id=session_id, timeout=6)
+        return {"ok": True, "key": key}
+
     async def close_browser(self) -> None:
         """通过 CDP 优雅关闭整个浏览器(Windows 启动器交接场景的可靠停止方式)。"""
         try:

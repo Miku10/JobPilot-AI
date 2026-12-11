@@ -1647,14 +1647,33 @@ function openScreenMirror() {
     <div class="mirror-bar">
       <input type="text" id="mirrorText" placeholder="输入文本(先点击页面输入框聚焦,再键入)"/>
       <button class="btn btn-primary btn-sm" id="mirrorType">键入</button>
+      <button class="btn btn-secondary btn-sm" data-mkey="Enter" title="回车:提交表单/登录">↵ 回车</button>
+      <button class="btn btn-secondary btn-sm" data-mkey="Tab" title="Tab:跳到下一个输入框">Tab</button>
+      <button class="btn btn-quiet btn-sm" data-mkey="Backspace" title="退格">⌫</button>
       <label class="micro" for="mirrorQuality" style="margin-left:auto">画质</label>      <select id="mirrorQuality" class="select-sm" style="min-width:92px">
-        <option value="45">流畅</option>
-        <option value="65" selected>标准</option>
+        <option value="45" selected>流畅</option>
+        <option value="65">标准</option>
         <option value="85">清晰</option>
       </select>
       <button class="btn btn-secondary btn-sm" id="mirrorUp" title="向上滚动" aria-label="向上滚动">↑</button>
       <button class="btn btn-secondary btn-sm" id="mirrorDown" title="向下滚动" aria-label="向下滚动">↓</button>
       <button class="btn btn-quiet btn-sm" id="mirrorStop">暂停画面</button>
+    </div>
+    <div class="mirror-bar" style="margin-top:8px">
+      <span class="micro" style="align-self:center">采集会话</span>
+      <select id="collectPlatform" class="select-sm" style="min-width:110px">
+        <option value="boss">BOSS直聘</option>
+        <option value="zhaopin">智联招聘</option>
+        <option value="yupao">鱼泡直聘</option>
+      </select>
+      <button class="btn btn-primary btn-sm" id="collectStart">开始旁听</button>
+      <button class="btn btn-secondary btn-sm" id="collectStop" disabled>结束并入库</button>
+      <span class="micro" id="collectState" style="align-self:center;margin-left:auto">未开始</span>
+    </div>
+    <div class="callout" style="margin:8px 0 0">
+      <strong>采集会话怎么用</strong>
+      <div class="micro" style="margin-top:4px">点「开始旁听」后,你在画面里正常搜索、筛选、翻页;应用只<strong>被动旁听页面自己发出的岗位列表接口</strong>,不构造请求、不读 Cookie、不保存原始响应。</div>
+      <div class="micro" style="margin-top:2px">注意:BOSS <strong>未登录时接口不返回薪资</strong>(实测 salaryDesc 为空)。要拿到薪资请先在画面里登录,再开始旁听。</div>
     </div>
     <div class="micro" style="margin:8px 0 0">画面上可<b>直接按住拖动</b>(滑块验证、拖拽排序):你的鼠标动作被原样转发,拖动中帧率自动提高。系统不识别缺口、不生成拟人轨迹、不自动重试验证 —— 滑动验证由你本人完成。</div>
     <div class="mirror-bar">
@@ -1695,7 +1714,8 @@ function openScreenMirror() {
   // 帧率自适应:空闲 900ms;指针按下期间 220ms(拖滑块必须有即时反馈,否则拖不动)
   const loop = () => {
     if (!_mirror) return;
-    const wait = _mirror.paused ? 1500 : (_mirror.dragging ? 220 : 900);
+    // 后端每帧已压到 1 次 CDP 往返(实测中位 34ms),因此可用更高帧率
+    const wait = _mirror.paused ? 1200 : (_mirror.dragging ? 110 : 320);
     _mirror.timer = setTimeout(() => { Promise.resolve(refresh()).finally(loop); }, wait);
   };
   _mirror.timer = setTimeout(() => { Promise.resolve(refresh()).finally(loop); }, 400);
@@ -1767,6 +1787,56 @@ function openScreenMirror() {
   document.getElementById("mirrorText").addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); typeBtn.click(); }
   });
+  const cs = document.getElementById("collectState");
+  const btnStart = document.getElementById("collectStart");
+  const btnStop = document.getElementById("collectStop");
+  const renderState = (st) => {
+    if (!st || !st.active) {
+      cs.textContent = st && st.collected != null ? `上次采集 ${st.collected} 条` : "未开始";
+      btnStart.disabled = false; btnStop.disabled = true;
+      return;
+    }
+    cs.textContent = `旁听中 · 命中 ${st.matched_responses || 0} 个响应 · 已识别 ${st.collected || 0} 条`;
+    btnStart.disabled = true; btnStop.disabled = false;
+  };
+  const pollCollect = async () => {
+    if (!_mirror) return;
+    try { renderState(await api("GET", "/collect/state")); } catch {}
+  };
+  pollCollect();
+  const collectTimer = setInterval(pollCollect, 2500);
+  _mirror.collectTimer = collectTimer;
+
+  btnStart.onclick = async () => {
+    btnStart.disabled = true;
+    try {
+      const platform = document.getElementById("collectPlatform").value;
+      const r = await api("POST", "/collect/start", { platform });
+      toast(`已开始旁听 ${r.label}:现在搜索、翻页都会被动采集`);
+      pollCollect();
+    } catch (e) { toast(e.message); btnStart.disabled = false; }
+  };
+  btnStop.onclick = async () => {
+    btnStop.disabled = true;
+    try {
+      const r = await api("POST", "/collect/stop", {});
+      toast(`采集结束:识别 ${r.collected} 条,新入库 ${r.imported} 条${r.skipped ? `(重复跳过 ${r.skipped})` : ""}`);
+      if (r.errors && r.errors.length) setTimeout(() => toast(r.errors[0]), 900);
+      clearInterval(collectTimer);
+      renderState({ active: false, collected: r.collected });
+      if (r.imported) setTimeout(() => renderPage("jobs"), 800);
+    } catch (e) { toast(e.message); btnStop.disabled = false; }
+  };
+
+  document.querySelectorAll("[data-mkey]").forEach((b) => {
+    b.onclick = async () => {
+      try {
+        await api("POST", "/browser/screen/key", { key: b.dataset.mkey });
+        toast("已发送 " + b.dataset.mkey);
+        setTimeout(refresh, 120);
+      } catch (e) { onErr(e); }
+    };
+  });
   document.getElementById("mirrorStop").onclick = () => {
     if (!_mirror) return;
     _mirror.paused = !_mirror.paused;
@@ -1788,7 +1858,11 @@ function openScreenMirror() {
 }
 
 function closeScreenMirror() {
-  if (_mirror) { clearTimeout(_mirror.timer); _mirror = null; }
+  if (_mirror) {
+    clearTimeout(_mirror.timer);
+    if (_mirror.collectTimer) clearInterval(_mirror.collectTimer);
+    _mirror = null;
+  }
   closeModal();
 }
 window.browserStart = async function () {
