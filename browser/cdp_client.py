@@ -329,8 +329,12 @@ class CDPClient:
                           held: bool | None = None) -> dict:
         """真实鼠标事件(mousePressed/mouseMoved/mouseReleased/mouseWheel)。
 
-        buttons 位掩码必须与按下状态一致:拖动过程中若为 0,页面会认为
-        鼠标已松开,滑块类交互直接失效(此前正是这个问题)。
+        两个字段语义不同,混用会让点击失效:
+        - `button`:本次事件涉及的物理按键。按下与**松开**都必须是 "left";
+          只有"未按住任何键的移动"才是 "none"。此前 mouseReleased 被发成 "none",
+          Chrome 不合成 click,表现为"点了登录按钮没反应"。
+        - `buttons`:事件之后的按下位掩码(左键=1)。拖动期间必须保持 1,
+          否则页面认为鼠标已松开,滑块类交互失效。
         """
         if kind == "wheel":
             return await self.send("Input.dispatchMouseEvent",
@@ -339,9 +343,11 @@ class CDPClient:
                                    session_id=session_id, timeout=8)
         if held is None:
             held = kind != "mouseReleased"
+        # 按下/松开:button 恒为物理键;移动:未按下时为 "none"
+        btn = button if (kind in ("mousePressed", "mouseReleased") or held) else "none"
         return await self.send("Input.dispatchMouseEvent",
                                {"type": kind, "x": x, "y": y,
-                                "button": button if held else "none",
+                                "button": btn,
                                 "buttons": 1 if (held and button == "left") else 0,
                                 "clickCount": click_count,
                                 "timestamp": time.time()},

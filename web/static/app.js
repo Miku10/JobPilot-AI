@@ -1740,19 +1740,30 @@ function openScreenMirror() {
         const q = pending; pending = null;
         try { await api("POST", "/browser/screen/pointer", { phase: "move", x: q.x, y: q.y }); }
         catch { break; }
+        await new Promise((r) => setTimeout(r, 40));   // 约 25fps,避免打爆后端
       }
       sending = false;
     })();
   };
 
-  img.addEventListener("pointerdown", async (ev) => {
+  // 指针事件必须严格串行:down/move/up 各自 await 时,慢网络下 up 可能先于 down 送达,
+  // 页面就收不到一次完整点击。这里用一条 Promise 链保证发送顺序。
+  let chain = Promise.resolve();
+  const sendPointer = (payload) => {
+    chain = chain.then(async () => {
+      try { await api("POST", "/browser/screen/pointer", payload); }
+      catch (e) { onErr(e); }
+    });
+    return chain;
+  };
+
+  img.addEventListener("pointerdown", (ev) => {
     if (!_mirror || !_mirror.vp) return;
     ev.preventDefault();
     try { img.setPointerCapture(ev.pointerId); } catch {}
     const p = toPage(ev);
-    downAt = p; moved = false; _mirror.dragging = true;
-    try { await api("POST", "/browser/screen/pointer", { phase: "down", x: p.x, y: p.y }); }
-    catch (e) { onErr(e); _mirror.dragging = false; downAt = null; }
+    downAt = p; moved = false; pending = null; _mirror.dragging = true;
+    sendPointer({ phase: "down", x: p.x, y: p.y });
   });
 
   img.addEventListener("pointermove", (ev) => {
@@ -1762,16 +1773,16 @@ function openScreenMirror() {
     if (moved) sendMove(p);
   });
 
-  const endPointer = async (ev) => {
+  const endPointer = (ev) => {
     if (!downAt || !_mirror) return;
     const p = toPage(ev);
     const wasMoved = moved;
     downAt = null; moved = false;
-    try { await api("POST", "/browser/screen/pointer", { phase: "up", x: p.x, y: p.y }); }
-    catch (e) { onErr(e); }
-    _mirror.dragging = false;
-    setTimeout(refresh, 120);
-    toast(wasMoved ? `已拖动到 (${p.x}, ${p.y})` : `已点击 (${p.x}, ${p.y})`);
+    sendPointer({ phase: "up", x: p.x, y: p.y }).then(() => {
+      _mirror && (_mirror.dragging = false);
+      setTimeout(() => _mirror && refresh(), 120);
+      toast(wasMoved ? `已拖动到 (${p.x}, ${p.y})` : `已点击 (${p.x}, ${p.y})`);
+    });
   };
   img.addEventListener("pointerup", endPointer);
   img.addEventListener("pointercancel", endPointer);
