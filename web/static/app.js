@@ -981,7 +981,10 @@ async function renderResumes() {
                 ${r.parse_status === "parsed" ? '<span class="tag green">已解析</span>' : r.parse_status === "needs_review" ? `<span class="tag yellow">待确认 ${(r.needs_review_keys || []).length} 项</span>` : r.parse_status === "failed" ? '<span class="tag red">解析失败</span>' : '<span class="tag gray">排队中</span>'}</div>
               <div class="company-line">${r.confidence_summary != null ? `平均置信度 ${(r.confidence_summary * 100).toFixed(0)}% · ` : ""}字段: ${Object.keys(r.fields || {}).map(esc).join(", ") || "—"}</div>
             </div>
-            <button class="btn btn-secondary btn-sm" onclick="resumeDetail('${r.version_id}')">查看/确认</button>
+            <div class="row-actions">
+              <button class="btn btn-secondary btn-sm" onclick="resumeDetail('${r.version_id}')">查看/确认</button>
+              <button class="btn btn-quiet btn-sm" onclick="deleteResume('${r.id}', '${esc(r.name)}')">删除</button>
+            </div>
           </div>`).join("") : '<div class="empty-state">暂无简历。上传后 AI 解析字段并标注置信度。</div>'}
         <p class="note">确认后的字段会成为匹配依据;手机号/邮箱默认遮蔽展示。</p>
       </section>
@@ -1043,6 +1046,24 @@ function fieldValueText(value) {
     return String(x);
   }).join("\n");
 }
+
+window.deleteResume = function (resumeId, name) {
+  openModal(`
+    <div class="modal-head"><h3>删除简历</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+    <p class="note">将删除「<strong>${esc(name)}</strong>」及其全部解析版本与磁盘文件。
+      <strong>已确认的职业事实会保留</strong>，不会随简历消失。</p>
+    <p class="note text-danger">此操作不可撤销。</p>
+    <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-danger" id="drOk">确认删除</button></div>`);
+  document.getElementById("drOk").onclick = async () => {
+    try {
+      const r = await api("DELETE", `/resumes/${resumeId}`);
+      closeModal();
+      toast(`已删除（${r.versions} 个版本，${r.files_removed} 个文件）`);
+      renderPage("resumes");
+    } catch (e) { toast(e.message); }
+  };
+};
 
 window.editField = async function (resumeId, versionId, key) {
   const label = RESUME_FIELD_LABELS[key] || key;

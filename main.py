@@ -307,6 +307,56 @@ def api_list_resumes(request: Request):
     return out
 
 
+@app.delete("/api/v1/resumes/{resume_id}")
+def api_delete_resume(resume_id: str, request: Request):
+    """删除一份简历及其解析版本与磁盘文件。
+
+    已确认的职业事实**不随之删除**:它们经用户逐条确认,独立于简历存在,
+    删简历不该静默丢掉用户确认过的数据(返回里明确说明)。
+    """
+    uid = user_id_from_request(request)
+    conn = database.get_conn()
+    row = conn.execute("SELECT id, name FROM resumes WHERE id=? AND user_id=?",
+                       (resume_id, uid)).fetchone()
+    if not row:
+        return _err(404, "NOT_FOUND", "简历不存在或不属于当前用户")
+
+    version_rows = conn.execute(
+        "SELECT id, file_relative_path FROM resume_versions WHERE resume_id=?",
+        (resume_id,)).fetchall()
+    files_root = config.FILES_DIR.resolve()
+    targets = []
+    for r in version_rows:
+        rel = r["file_relative_path"]
+        if not rel:
+            continue
+        p = (config.FILES_DIR / rel).resolve()
+        # 只允许删私有目录内的文件:路径来自库字段,仍做一次归属校验
+        if not p.is_relative_to(files_root):
+            log.warning("简历文件路径越界，跳过删除: %s", rel)
+            continue
+        targets.append(p)
+
+    with database.tx(immediate=True) as tx:
+        tx.execute("DELETE FROM resumes WHERE id=? AND user_id=?", (resume_id, uid))
+
+    removed = 0
+    for p in targets:
+        try:
+            if p.exists():
+                p.unlink()
+                removed += 1
+        except OSError:
+            log.warning("简历文件删除失败: %s", p)
+
+    audit.log_action(uid, "resume.delete", "resume", resume_id,
+                     detail=f"name={row['name']} versions={len(version_rows)} files={removed}",
+                     actor="user")
+    return {"ok": True, "deleted": resume_id, "versions": len(version_rows),
+            "files_removed": removed,
+            "note": "已确认的职业事实已保留，未随简历删除。"}
+
+
 @app.get("/api/v1/resumes/{resume_id}/versions/{version_id}/fields/{field_key}")
 def api_resume_field(request: Request, resume_id: str, version_id: str, field_key: str):
     """按需取单个字段明文(仅在用户点击"修正"时调用,可审计)。"""
