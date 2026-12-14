@@ -5,6 +5,7 @@ docs02:FastAPI 同时提供页面与 API;Jinja2 模板;SSE 推送任务事件;�
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import secrets
@@ -788,6 +789,58 @@ async def api_delete_all(request: Request, payload: dict):
 # ================= V1.3 增量 API(docs07 第三节) =================
 
 # ---- 市场洞察 ----
+@app.post("/api/v1/capture/api")
+async def api_capture_api(request: Request):
+    """接收浏览器插件旁听到的结构化岗位记录。
+
+    与 /capture 的区别:这里收的是页面**自己收到**的接口数据(明文薪资、公司、城市),
+    不依赖 DOM 类名,也不受字体混淆影响。令牌校验与字段白名单同 /capture。
+    明确不接受:Cookie、请求头、招聘者身份字段。
+    """
+    from .browser import collector
+    from .services import capture_service
+
+    uid = user_id_from_request(request)
+    try:
+        payload = json.loads((await request.body()).decode("utf-8", "replace") or "{}")
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+    except (ValueError, UnicodeDecodeError) as e:
+        return _err(400, "BAD_JSON", str(e))
+    if not hmac.compare_digest(str(payload.get("token") or ""),
+                               config.get_or_create_capture_token()):
+        _log_action("capture.api.denied", {}, False, "INVALID_TOKEN")
+        return _err(401, "INVALID_TOKEN", "采集令牌无效")
+
+    platform = str(payload.get("platform") or "boss").strip().lower()[:20]
+    if platform not in collector.PLATFORMS:
+        return _err(400, "BAD_PARAM", f"不支持的平台: {platform}")
+    records = payload.get("records")
+    if not isinstance(records, list) or not records:
+        return _err(400, "BAD_PARAM", "records 必须是非空数组")
+    if len(records) > 200:
+        return _err(400, "BAD_PARAM", "单次最多 200 条")
+
+    items = []
+    for raw in records:
+        if isinstance(raw, dict):
+            rec = collector.normalize(platform, raw)
+            if rec:
+                items.append(rec)
+    if not items:
+        return _err(400, "NO_FIELDS", "记录里没有可识别的岗位字段")
+
+    site_name = str(payload.get("site_name") or "").strip()[:40]
+    page_url = str(payload.get("page_url") or "")[:500] or None
+    result = collector.import_items(uid, platform, items, page_url or "")
+    audit.log_action(uid, "capture.api", "jobs", platform,
+                     detail=f"records={len(items)} imported={result.get('imported')}", actor="extension")
+    return {"ok": True, "platform": platform, "site_name": site_name or None,
+            "collected": len(items), **result,
+            "authorization_basis": "用户本人登录会话下,插件旁听页面自身收到的岗位数据;"
+                                   "平台侧第三方工具许可待确认,仅用于个人求职辅助,不再分发"}
+
+
 @app.get("/api/v1/extension/download")
 def extension_download():
     """打包浏览器插件供下载(加载已解压的扩展程序即可用)。"""

@@ -108,3 +108,120 @@ async function capture(tabId, siteNameOverride) {
   if (resp.status === 401) return { ok: false, error: "采集令牌无效:请在设置里重新粘贴" };
   return { ok: false, error: (d && d.message) || `HTTP ${resp.status}` };
 }
+
+// ── 采集会话:用户点「开始旁听」后,才缓冲页面**自己收到**的岗位接口数据 ──
+// 不构造请求、不改请求头、不读 Cookie。数据是服务端返回给该页面并正在展示的。
+let arm = null;
+let buffer = [];
+
+const ALIASES = {
+  job_id: ["encryptJobId", "jobId", "id", "positionId"],
+  title: ["jobName", "title", "positionName", "jobTitle"],
+  salary: ["salaryDesc", "salary", "salaryStr", "wage"],
+  company: ["brandName", "companyName", "company", "orgName"],
+  city: ["cityName", "city", "workCity"],
+  district: ["areaDistrict", "areaName", "districtName"],
+  experience: ["jobExperience", "experienceName"],
+  degree: ["jobDegree", "degreeName"],
+  labels: ["jobLabels", "tags", "skills"],
+  stage: ["brandStageName", "financeStage"],
+  industry: ["brandIndustry", "industryName"],
+  scale: ["brandScaleName", "companySize"],
+  desc: ["jobDescription", "description", "jobDesc"],
+};
+
+// 明确不上报的字段:招聘者身份与凭证类
+const DROP = ["bossName", "encryptBossId", "securityId", "lid", "bossAvatar", "contact"];
+
+function pick(raw) {
+  const rec = {};
+  for (const [field, keys] of Object.entries(ALIASES)) {
+    for (const k of keys) {
+      const v = raw[k];
+      if (v === undefined || v === null || v === "") continue;
+      rec[field] = Array.isArray(v) ? v.slice(0, 12).join("、") : String(v).slice(0, 1200);
+      break;
+    }
+  }
+  DROP.forEach((k) => delete rec[k]);
+  return rec;
+}
+
+function extractJobs(obj) {
+  const lists = [];
+  (function walk(node, depth) {
+    if (depth > 4 || !node) return;
+    if (Array.isArray(node)) {
+      if (node.length && node.every((x) => x && typeof x === "object")) lists.push(node);
+      node.slice(0, 4).forEach((v) => walk(v, depth + 1));
+      return;
+    }
+    if (typeof node === "object") Object.values(node).forEach((v) => walk(v, depth + 1));
+  })(obj, 0);
+  const out = [];
+  for (const list of lists) {
+    for (const raw of list) {
+      if (!raw || typeof raw !== "object") continue;
+      const rec = pick(raw);
+      if (rec.title) out.push(rec);
+    }
+    if (out.length >= 60) break;
+  }
+  return out;
+}
+
+async function flush() {
+  if (!buffer.length || !arm) return 0;
+  const cfg = await getConfig();
+  if (!cfg.token) return 0;
+  const items = buffer.splice(0, buffer.length);
+  const base = String(cfg.endpoint || "").replace(/\/+$/, "");
+  try {
+    const r = await fetch(base + "/api/v1/capture/api", {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=UTF-8" },
+      credentials: "omit",
+      body: JSON.stringify({ token: cfg.token, client: "extension", platform: arm.platform,
+                             site_name: arm.siteName, records: items }),
+    });
+    const d = await r.json().catch(() => ({}));
+    arm.count += (d && (d.imported || d.collected)) || 0;
+    return items.length;
+  } catch (e) {
+    buffer.unshift(...items);
+    return 0;
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg) return;
+  if (msg.type === "api_payload") {
+    if (!arm) { sendResponse({ ok: true, ignored: true }); return; }
+    const recs = extractJobs(msg.json);
+    if (recs.length) {
+      buffer.push(...recs);
+      if (buffer.length >= 30) flush();
+    }
+    sendResponse({ ok: true, buffered: buffer.length });
+    return true;
+  }
+  if (msg.type === "arm") {
+    arm = { platform: msg.platform || "boss", siteName: msg.siteName || "",
+            started: Date.now(), count: 0 };
+    buffer = [];
+    sendResponse({ ok: true });
+    return true;
+  }
+  if (msg.type === "disarm") {
+    flush().then((n) => { const c = arm ? arm.count : 0; arm = null;
+      sendResponse({ ok: true, flushed: n, imported: c }); });
+    return true;
+  }
+  if (msg.type === "status") {
+    sendResponse({ ok: true, armed: !!arm, buffered: buffer.length,
+                   platform: arm && arm.platform, siteName: arm && arm.siteName });
+    return true;
+  }
+});
+
+setInterval(() => { if (buffer.length) flush(); }, 6000);

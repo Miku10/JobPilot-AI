@@ -254,15 +254,16 @@ def import_items(user_id: str, platform: str, items: list[dict], page_url: str) 
                 continue
             tx.execute(
                 "INSERT INTO jobs (id, user_id, source_id, source_record_id, source_url, source_method,"
-                " capture_channel, capture_host, collect_method, title, company_name, career_track,"
+                " capture_channel, capture_host, capture_client, collect_method, title, company_name, career_track,"
                 " location_json, salary_json, requirements_json, description_text,"
                 " first_seen_at, last_seen_at, last_verified_at, source_confidence, content_hash, dedupe_key,"
                 " is_demo, status, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     sanitizer.new_id(), user_id, source_id, rec.get("job_id"), page_url or None,
                     "manual_import", None, capture_service.platform_for_host(
-                        _host_of(page_url) if page_url else cfg["hosts"][0])[2], "cdp_api",
+                        _host_of(page_url) if page_url else cfg["hosts"][0])[2],
+                    "extension", "extension_api",
                     title, company, track,
                     json.dumps({"city": city, "district": rec.get("district")}, ensure_ascii=False),
                     json.dumps(salary, ensure_ascii=False),

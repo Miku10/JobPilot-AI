@@ -3,12 +3,19 @@
   "name": "JobPilot 采集",
   "version": "1.0.0",
   "description": "在你自己浏览岗位页面时,一键把当前页面的可见文字交给你本机的 JobPilot。不读取 Cookie、不上传登录凭证。",
-  "permissions": ["storage", "activeTab", "scripting"],
+  "permissions": [
+    "storage",
+    "activeTab",
+    "scripting"
+  ],
   "host_permissions": [
     "http://127.0.0.1/*",
     "http://localhost/*"
   ],
-  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
   "action": {
     "default_popup": "popup.html",
     "default_title": "采集此页到 JobPilot"
@@ -16,5 +23,37 @@
   "background": {
     "service_worker": "background.js"
   },
-  "icons": {}
+  "icons": {},
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.zhipin.com/*",
+        "https://*.zhipin.com/*",
+        "https://www.zhaopin.com/*",
+        "https://*.zhaopin.com/*",
+        "https://*.yupao.com/*",
+        "https://*.yupaojz.com/*"
+      ],
+      "js": [
+        "interceptor.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.zhipin.com/*",
+        "https://*.zhipin.com/*",
+        "https://www.zhaopin.com/*",
+        "https://*.zhaopin.com/*",
+        "https://*.yupao.com/*",
+        "https://*.yupaojz.com/*"
+      ],
+      "js": [
+        "relay.js"
+      ],
+      "run_at": "document_start",
+      "world": "ISOLATED"
+    }
+  ]
 }
