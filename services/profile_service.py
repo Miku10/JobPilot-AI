@@ -156,10 +156,11 @@ def draft_from_resume(user_id: str) -> dict:
     salary = job_service.parse_salary_text(str(vals.get("expected_salary") or ""))
 
     # 优先级:简历写明的意向岗位 > 城市+首个技能 > 兜底
+    # 有意向岗位时不再拼城市前缀:画像名应当就是那个人想做的岗位,
+    # 拼成"长沙市 Agent"既难读也不像个人主页上的标题。
     role_hint = str(vals.get("target_role") or "").strip()
     if role_hint:
-        city0 = cities[0] if cities else ""
-        title = f"{city0} {role_hint}".strip() if city0 and city0 not in role_hint else role_hint
+        title = role_hint
     else:
         title_bits = [cities[0] if cities else "", skills[0] if skills else "求职目标"]
         title = " ".join(t for t in title_bits if t).strip() or "我的求职目标"

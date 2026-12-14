@@ -157,6 +157,34 @@ def _http(e: Exception) -> HTTPException:
     return HTTPException(400, msg)
 
 
+def _resolve_profile_id(uid: str, explicit: str | None = None) -> str | None:
+    """取当前生效的求职档案 id。
+
+    画像已经"隐形"了(用户 2026-12-14:多余):界面不再让用户创建/选择,
+    这里直接向 analysis_service 要一条 —— 没有就从简历派生,派生不出来返回 None。
+    显式传入的 id 仍然优先(监测任务等老调用方)。
+    """
+    if explicit:
+        return explicit
+    from .services import analysis_service
+
+    pid, _info = analysis_service.ensure_profile(uid)
+    return pid
+
+
+def _enqueue_analysis(uid: str, trigger: str, job_ids: list[str] | None = None) -> None:
+    """数据进来之后自动排一条完整分析(画像→匹配→差距→市场→解读)。
+
+    不再让用户逐个点按钮;失败也不能连坐主请求(采集写入成功就是成功)。
+    """
+    try:
+        from .services import analysis_service
+
+        analysis_service.enqueue(uid, trigger, job_ids)
+    except Exception:
+        log.warning("自动分析入队失败(不影响本次写入)", exc_info=True)
+
+
 # ---------------- 页面路由 ----------------
 @app.get("/", response_class=HTMLResponse)
 def landing(request: Request):
@@ -166,24 +194,22 @@ def landing(request: Request):
 @app.get("/app", response_class=HTMLResponse)
 def app_shell(request: Request):
     uid = user_id_from_request(request)
-    profiles = profile_service.list_profiles(uid)
     notifications = progress_service.list_notifications(uid, unread_only=True)
     return templates.TemplateResponse(request, "app.html", {
-        "page": "dashboard", "profiles": profiles,
-        "unread_count": len(notifications),
+        "page": "dashboard", "unread_count": len(notifications),
     })
 
 
 @app.get("/app/{page}", response_class=HTMLResponse)
 def app_page(request: Request, page: str):
     uid = user_id_from_request(request)
-    if page not in ("dashboard", "jobs", "monitors", "agent", "resumes", "progress", "sources", "settings",
+    if page not in ("dashboard", "jobs", "monitors", "resumes", "progress", "sources", "settings",
                     "market", "career", "growth", "workshop"):
         raise HTTPException(404, "页面不存在")
-    profiles = profile_service.list_profiles(uid)
+    # 每次页面渲染都查一次画像列表,但模板根本不用它 —— 去掉这次多余查询
     notifications = progress_service.list_notifications(uid, unread_only=True)
     return templates.TemplateResponse(request, "app.html", {
-        "page": page, "profiles": profiles, "unread_count": len(notifications),
+        "page": page, "unread_count": len(notifications),
     })
 
 
@@ -426,11 +452,8 @@ async def api_sync_mohrss(request: Request, payload: dict = None):
     except ValueError as e:
         raise _http(e)
     if result.get("ok") and (result.get("imported") or result.get("updated")):
-        # 同步后对当前画像执行"新数据即匹配"
-        profiles = profile_service.list_profiles(uid)
-        if profiles:
-            runner.enqueue("job_match", {"career_profile_id": profiles[0]["id"], "user_id": uid},
-                           idempotency_key=f"jobmatch:sync:{database.utcnow()[:19]}")
+        # 同步后自动跑完整分析链(不再只跑匹配)
+        _enqueue_analysis(uid, "sync")
     return result
 
 
@@ -467,11 +490,8 @@ async def api_import_job(request: Request, payload: dict):
     except ValueError as e:
         raise _http(e)
     # 新导入即匹配(PRD 5.8:手动导入来源采用"新导入即匹配")
-    profiles = profile_service.list_profiles(uid)
-    if profiles:
-        runner.enqueue("job_match", {"career_profile_id": profiles[0]["id"], "user_id": uid,
-                                     "job_ids": [result["job_id"]]},
-                       idempotency_key=f"jobmatch:{result['job_id']}:{profiles[0]['id']}")
+    # 2026-12-14:不再只排队"匹配",而是排队完整分析链(匹配只是其中一步)
+    _enqueue_analysis(uid, "manual_import", [result["job_id"]])
     return result
 
 
@@ -486,12 +506,9 @@ def api_job_detail(request: Request, job_id: str):
 @app.post("/api/v1/jobs/{job_id}/match")
 async def api_match_job(request: Request, job_id: str, payload: dict = None):
     uid = user_id_from_request(request)
-    profile_id = (payload or {}).get("career_profile_id")
+    profile_id = _resolve_profile_id(uid, (payload or {}).get("career_profile_id"))
     if not profile_id:
-        profiles = profile_service.list_profiles(uid)
-        if not profiles:
-            raise HTTPException(400, "请先创建求职画像")
-        profile_id = profiles[0]["id"]
+        raise HTTPException(400, "还没有可用的求职档案:上传一份简历,系统会自动建立")
     results = match_service.match_profile_jobs(profile_id, uid, [job_id])
     return results[0] if results else {}
 
@@ -561,6 +578,11 @@ def api_list_monitors(request: Request):
 async def api_create_monitor(request: Request, payload: dict):
     uid = user_id_from_request(request)
     conn = database.get_conn()
+    # 画像已隐形化:此前直接 payload["career_profile_id"],不带就是 500,
+    # 而且 monitor_tasks 上该列 NOT NULL + 外键。改为自动派生。
+    profile_id = _resolve_profile_id(uid, payload.get("career_profile_id"))
+    if not profile_id:
+        return _err(400, "NO_PROFILE", "还没有可用的求职档案:上传一份简历,系统会自动建立")
     # 授权检查:仅 approved_api 来源可进入自动调度(docs04 5.2)
     source_ids = payload.get("source_ids") or []
     auto_sources = []
@@ -575,7 +597,7 @@ async def api_create_monitor(request: Request, payload: dict):
             "INSERT INTO monitor_tasks (id, user_id, career_profile_id, name, source_ids, query_json,"
             " schedule_type, schedule_expression, timezone, notification_policy, status, next_run_at,"
             " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (mid, uid, payload["career_profile_id"], payload.get("name") or "监测任务",
+            (mid, uid, profile_id, payload.get("name") or "监测任务",
              json.dumps(source_ids), json.dumps(payload.get("query") or {}, ensure_ascii=False),
              payload.get("schedule_type", "daily"), payload.get("schedule_time", "09:00"),
              payload.get("timezone", "Asia/Shanghai"), json.dumps(payload.get("notification") or {"in_app": True}),
@@ -735,12 +757,9 @@ def api_system_status():
 async def api_match_batch(request: Request, payload: dict):
     """对一组岗位执行匹配(供工作台/岗位页)。"""
     uid = user_id_from_request(request)
-    profile_id = payload.get("career_profile_id")
+    profile_id = _resolve_profile_id(uid, payload.get("career_profile_id"))
     if not profile_id:
-        profiles = profile_service.list_profiles(uid)
-        if not profiles:
-            return []
-        profile_id = profiles[0]["id"]
+        return []
     try:
         return match_service.match_profile_jobs(profile_id, uid, payload.get("job_ids"))
     except ValueError as e:
@@ -883,6 +902,7 @@ async def api_capture_api(request: Request):
     site_name = str(payload.get("site_name") or "").strip()[:40]
     page_url = str(payload.get("page_url") or "")[:500] or None
     result = collector.import_items(uid, platform, items, page_url or "")
+    _enqueue_analysis(uid, "extension")
     audit.log_action(uid, "capture.api", "jobs", platform,
                      detail=f"records={len(items)} imported={result.get('imported')}", actor="extension")
     return {"ok": True, "platform": platform, "site_name": site_name or None,
@@ -1040,6 +1060,7 @@ async def api_capture(request: Request):
         return JSONResponse(status_code=400,
                             content={"error_code": code, "message": msg.replace("POLICY_BLOCKED: ", "")},
                             headers=_CAPTURE_CORS)
+    _enqueue_analysis(uid, "paste", [result["job_id"]] if result.get("job_id") else None)
     return JSONResponse(content=result, headers=_CAPTURE_CORS)
 
 
@@ -1324,6 +1345,51 @@ def api_draft_list(request: Request):
         d["claims"] = claims
         out.append(d)
     return out
+
+
+# ---- 自动分析(后台自动跑;这里只读结果与手动重跑) ----
+@app.get("/api/v1/analysis/latest")
+def api_analysis_latest(request: Request):
+    """最近一次自动分析的结果(工作台/竞争力页直接读它)。"""
+    from .services import analysis_service
+
+    uid = user_id_from_request(request)
+    run = analysis_service.latest_run(uid)
+    return {"run": run, "ai": _ai_status()}
+
+
+@app.get("/api/v1/analysis/runs")
+def api_analysis_runs(request: Request, limit: int = Query(10, ge=1, le=30)):
+    from .services import analysis_service
+
+    return analysis_service.list_runs(user_id_from_request(request), limit)
+
+
+@app.post("/api/v1/analysis/run")
+async def api_analysis_run(request: Request, payload: dict = None):
+    """手动重跑(正常情况下不需要点:采集/导入后会自动跑)。"""
+    from .services import analysis_service
+
+    uid = user_id_from_request(request)
+    force = bool((payload or {}).get("force"))
+    try:
+        tid = analysis_service.enqueue(uid, "manual", None, force=force)
+    except Exception as e:
+        raise _http(e)
+    return {"queued": True, "task_id": tid,
+            "note": "分析在后台进行;采集或导入岗位后会自动触发,通常不用手动点。"}
+
+
+def _ai_status() -> dict:
+    """如实告诉界面:AI 到底有没有配上。规则结果不会被标成 AI。"""
+    try:
+        from .services import ai_config_service
+
+        cfg = ai_config_service.get_config()
+        ready = bool(cfg.get("enabled") and cfg.get("base_url") and cfg.get("model"))
+        return {"configured": ready, "model": cfg.get("model") or None}
+    except Exception:
+        return {"configured": False, "model": None}
 
 
 # ---- AI 模型配置(界面可配;Key 本地混淆存储,永不回显/入日志) ----

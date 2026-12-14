@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 from urllib.parse import urlparse
 import json
 import os
@@ -209,6 +210,10 @@ async def chat(messages: list[dict], max_tokens: int = 800, temperature: float |
             data = r.json()
             return data["choices"][0]["message"]["content"]
     except Exception as e:
-        from ..security import sanitize_for_log
-        print(f"[ai] 调用失败: {sanitize_for_log(str(e), 150)}")
+        # 此前写成 `from ..security import sanitize_for_log`,但 security/__init__.py 是空的,
+        # 于是在异常处理里再抛 ImportError —— 调用方拿不到 None 回退,AI 失败会连坐整条链路。
+        from ..security.sanitizer import sanitize_for_log
+
+        log = logging.getLogger("jobpilot.ai")
+        log.warning("AI 调用失败,回退规则结果: %s", sanitize_for_log(str(e), 150))
         return None

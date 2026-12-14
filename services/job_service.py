@@ -74,6 +74,15 @@ def parse_salary_text(text: str | None) -> dict:
             v *= 10000
         out["min"] = out["max"] = int(v)
     out["period"] = period or out["period"]
+    # 中文招聘文本里的 "20-30K" / "1.5-2万" 几乎都是月薪,只是没写"/月"。
+    # 此前一律落到 negotiable,连带匹配里"计薪周期不同"直接把薪资维度打到 0.4,
+    # 用户看到的解释还是"期望(None)"。这里按行业惯例补默认周期,但仍只在
+    # 能识别出金额时补,不猜。
+    if period is None and out["min"] is not None:
+        if mult in (1000, 10000):
+            out["period"] = "month"
+        elif out["min"] >= 1000:
+            out["period"] = "month"
     if out["min"] is None and out["max"] is None:
         out["period"] = "negotiable"
     return out

@@ -276,10 +276,13 @@ def _execute_tool(tool: str, args: dict, user_id: str, agent_task_id: str) -> st
         rows = job_service.search_jobs(user_id, {"keyword": args.get("keyword"), "limit": 5})
         return f"搜索到 {len(rows)} 个岗位" + (": " + "; ".join(r["title"] for r in rows[:3]) if rows else "")
     if tool == "job.match":
-        profiles = profile_service.list_profiles(user_id)
-        if not profiles:
-            return "尚无求职画像,请先创建画像再执行匹配"
-        out = match_service.match_profile_jobs(profiles[0]["id"], user_id)
+        # 画像已隐形化:没有就地从简历派生,不再要求用户先"创建画像"
+        from ..services import analysis_service
+
+        pid, info = analysis_service.ensure_profile(user_id)
+        if not pid:
+            return f"还没有可用的求职档案({info.get('reason') or '先上传简历'}),上传后会自动建立"
+        out = match_service.match_profile_jobs(pid, user_id)
         passed = sum(1 for r in out if r["hard_passed"])
         return f"对 {len(out)} 个岗位完成匹配, {passed} 个符合硬条件"
     if tool == "market.query":

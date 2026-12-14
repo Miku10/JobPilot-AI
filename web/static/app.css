@@ -1824,3 +1824,148 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) {
 }
 .more-sheet button:hover { border-color: var(--accent); background: var(--accent-weak); }
 .more-sheet .icon { width: 18px; text-align: center; color: var(--content-2); }
+
+/* ================= 自动分析:状态 chip + 链路面板 ================= */
+/* 「AI Agent」页已移除:分析在后台自动跑,界面上只需要知道
+   跑到哪一步、用了哪条引擎、结论是什么。 */
+.analysis-chip {
+  display: flex; align-items: center; gap: 10px;
+  padding: 6px 8px 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  background: var(--surface);
+  max-width: 380px;
+}
+.analysis-chip.busy { border-color: var(--accent); background: var(--accent-weak); }
+.analysis-chip-text { display: flex; flex-direction: column; line-height: 1.35; min-width: 0; }
+.analysis-chip-text strong { font-size: 12.5px; font-weight: 700; color: var(--content); }
+.analysis-chip-text small { font-size: 11px; color: var(--content-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.analysis-chip .btn { flex: none; }
+
+.dot.pulse { animation: jp-pulse 1.6s ease-in-out infinite; }
+@keyframes jp-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.8); } }
+@media (prefers-reduced-motion: reduce) { .dot.pulse { animation: none; } }
+
+.analysis-flow {
+  display: flex; flex-wrap: wrap; gap: 6px 0; align-items: center;
+  margin: var(--s2) 0 var(--s3);
+}
+.analysis-step {
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 10px 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-2);
+  font-size: 11.5px;
+  color: var(--content-2);
+}
+.analysis-step i {
+  width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: none;
+}
+.analysis-step.bad i { background: var(--danger); }
+.analysis-step strong { font-weight: 700; color: var(--content); }
+.analysis-step small { font-size: 10.5px; color: var(--content-3); font-variant-numeric: tabular-nums; }
+.analysis-step + .analysis-step { margin-left: 6px; }
+.analysis-step + .analysis-step::before {
+  content: ""; width: 10px; height: 1px; background: var(--line-strong); margin-right: 2px;
+}
+
+.analysis-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: var(--s4); }
+
+.insight-list { display: flex; flex-direction: column; gap: 8px; }
+.insight-row {
+  display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: start;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  background: var(--surface-2);
+}
+.insight-row strong { font-size: 12.5px; color: var(--content); }
+.insight-row .note { margin-top: 2px; font-size: 12px; color: var(--content-2); }
+
+/* ================= 求职档案(只读) ================= */
+.profile-archive {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px; background: var(--line); border: 1px solid var(--line);
+  border-radius: var(--r-control); overflow: hidden; margin-bottom: var(--s4);
+}
+.archive-row {
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 10px 12px; background: var(--surface);
+}
+.archive-row > span { font-size: 11px; color: var(--content-3); font-weight: 700; }
+.archive-row > b { font-size: 13px; color: var(--content); font-weight: 700; }
+.archive-row b .tag { margin-left: 6px; font-weight: 700; }
+
+.tag-cloud { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+
+.archive-exp {
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 8px 0 8px 12px;
+  border-left: 2px solid var(--line-strong);
+  margin-bottom: 6px;
+}
+.archive-exp strong { font-size: 12.5px; color: var(--content); }
+.archive-exp .note { font-size: 11.5px; color: var(--content-3); }
+
+@media (max-width: 760px) {
+  .analysis-chip { max-width: none; width: 100%; }
+  .profile-archive { grid-template-columns: 1fr; }
+  .insight-row { grid-template-columns: 1fr; }
+}
+
+/* ================= 简历卡片(个人主页式) ================= */
+.resume-hero { display: flex; gap: var(--s4); align-items: flex-start; flex-wrap: wrap; }
+.resume-avatar {
+  width: 56px; height: 56px; border-radius: 16px; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--accent-weak); color: var(--accent);
+  font-size: 20px; font-weight: 800;
+}
+.resume-hero-main { flex: 1; min-width: 200px; }
+.resume-hero-main h2 { margin: 0; font-size: 20px; letter-spacing: -.01em; color: var(--content); }
+.resume-hero-main .role { margin-top: 2px; font-size: 13px; color: var(--content-2); }
+.resume-hero-main .metas { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.resume-section { margin-top: var(--s5); }
+.resume-section > h3 {
+  margin: 0 0 var(--s3); font-size: 12px; font-weight: 800; letter-spacing: .06em;
+  text-transform: uppercase; color: var(--content-3);
+}
+.resume-timeline { position: relative; padding-left: 18px; }
+.resume-timeline::before {
+  content: ""; position: absolute; left: 5px; top: 4px; bottom: 4px; width: 2px;
+  background: var(--line); border-radius: 1px;
+}
+.resume-entry { position: relative; padding-bottom: var(--s4); }
+.resume-entry:last-child { padding-bottom: 0; }
+.resume-entry::before {
+  content: ""; position: absolute; left: -17px; top: 5px;
+  width: 9px; height: 9px; border-radius: 50%;
+  background: var(--surface); border: 2px solid var(--accent);
+}
+.resume-entry-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.resume-entry-head b { font-size: 13.5px; color: var(--content); }
+.resume-entry-head em { font-style: normal; font-size: 12.5px; color: var(--content-2); }
+.resume-entry-head span { font-size: 11.5px; color: var(--content-3); font-variant-numeric: tabular-nums; }
+.resume-entry ul { margin: 6px 0 0; padding-left: 16px; }
+.resume-entry li { font-size: 12.5px; color: var(--content-2); line-height: 1.65; }
+.resume-skill-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.resume-foot { margin-top: var(--s4); font-size: 11.5px; color: var(--content-3); }
+
+/* 简历卡片:弹窗里也不该像"字段表",而像一份可读的简历 */
+.resume-card {
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  background: var(--surface);
+  padding: var(--s5);
+}
+.resume-card .resume-section:first-of-type { margin-top: var(--s4); }
+.resume-foot {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  margin-top: var(--s5); padding-top: var(--s3);
+  border-top: 1px solid var(--line);
+  font-size: 11.5px; color: var(--content-3);
+}
+.resume-raw { margin-top: var(--s4); border-top: 1px solid var(--line); padding-top: var(--s3); }
+.resume-raw > summary { font-size: 12px; font-weight: 700; color: var(--content-2); cursor: pointer; }
+.resume-raw[open] > summary { margin-bottom: var(--s2); }

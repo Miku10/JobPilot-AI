@@ -442,3 +442,91 @@ AI 已配置 → 为每个结论生成一句人话解读；未配置 → 只出�
 - 本机 Chromium:VM `/usr/bin/chromium`(无头);80 端口服务已按用户要求停止并禁用
 - 工程脚本(仓库外):部署 `_deploy_vm.py`;测试 `_smoke_isolated.py`(4 套)或单独 `_smoke_api.py`/`_smoke_v13.py`/`_verify_capture.py`/`_verify_collector.py`(env `JP_BASE`/`JP_HOST`);页面自审 `_shoot3.py`/`_ui_shots.py`/`_shot_capui.py`(直连 CDP,不受 SSRF 限制);清理 `_reset_all.py`
 - 验证记录:本地四套全绿;VM 四套全绿;桥页端到端入库通过
+
+## Z. 2026-12-14 第二批:采集修复 + 去 AI Agent 页 + 分析全自动 + 画像隐形 + 简历主页卡片
+
+### Z1 插件旁听「拦截器共送来 0 个响应」根因与修复
+**根因(用脚本做了对照,不是猜的)**:旧正则要求 URL 里出现 `zhipin.com`,
+而站点实际用**相对路径** `/wapi/zpgeek/search/joblist.json?page=1` 调接口 → 每一条都被判定不命中。
+
+```
+OLD-MISS  NEW-HIT   /wapi/zpgeek/search/joblist.json?page=1&pageSize=30
+OLD-MISS  NEW-HIT   /wapi/zpgeek/joblist.json?query=python
+OLD-HIT   NEW-HIT   https://www.zhipin.com/wapi/zpgeek/search/joblist.json?page=2
+```
+
+- [x] `interceptor.js` 先把 URL 解析成绝对地址,匹配改为只看路径特征
+- [x] 新增**钩子心跳**(`kind:"hook"`,立即 + 300ms + 1500ms + 首个响应时各一发)与**中继心跳**
+      → 弹窗现在能区分「拦截器没装上」与「装上了但页面没发匹配请求」,上一轮正是卡在无法区分
+- [x] 撤回上一轮的错误方向:动态 `chrome.scripting.registerContentScripts` 需要 hosts 授权,
+      而插件只申请了 127.0.0.1 → 静默失败。回到 manifest 静态 `content_scripts` + 重载页面
+- [x] 弹窗计数改为:钩子状态 / 中继状态 / 看到的响应数 / 命中岗位接口数 / 解析出岗位数
+- [x] 新增 `tests/interceptor_test.js`:在 vm 沙箱里**真实加载** interceptor.js,
+      模拟 XHR/fetch 相对与绝对路径,10 项断言(修复前必失败)
+
+### Z2 「AI Agent」独立页面移除
+- [x] `app.html` 删除导航项与侧栏底部入口
+- [x] `app.js` 删除 `renderAgent` / `agentQuick` / `pollAgent` / `decide` / `agentDetail` 整块(约 130 行)
+- [x] `NAV_TITLES` / `PAGE_KEYS` / renderers 里的 agent 全部移除
+- [x] 后端 `/app/agent` 白名单去掉(直接 404)
+- 后端 agent 能力(意图→计划→审批→执行)保留,只是不再作为页面暴露
+
+### Z3 分析全自动(用户不改流程,数据进来就跑完)
+- [x] 新增 `services/analysis_service.py`:画像 → 批量匹配 → Top3 差距 → 市场聚合 → 结论解读
+      五步都记录 `status/ms/detail`;单步失败不拖垮整条链(状态记 `partial`)
+- [x] 新增表 `analysis_runs`、`analysis_insights`
+- [x] 触发点(全部入 `background_tasks` 队列,不阻塞请求):
+      `/capture/api`(插件)、`/capture`(粘贴)、`/jobs/import`(手动)、`/sources/mohrss/sync`(公开源)
+- [x] 新增 `GET /analysis/latest`、`GET /analysis/runs`、`POST /analysis/run`(手动重跑,`force` 绕过去重)
+- [x] 工作台用「自动分析」面板替换原 Agent 横幅:链路步骤 + 引擎标注 + 结论解读 + 市场样本数/局限
+- [x] 缺省去重:同一分钟内同一触发源只跑一次;连续采集 5 个岗位不会触发 5 条完整分析
+
+### Z4 「画像」隐形(用户:画像这个问题,多余了)
+- [x] `analysis_service.ensure_profile()`:没有就从简历建,有就**保守合并**
+      (只填补空缺、只做并集,**绝不删除或覆盖用户已有的偏好与约束**)
+- [x] `app.js` 的 `openProfileModal` 改为**只读**的「求职档案(来自简历)」视图,
+      要改就引导去改简历,而不是在弹窗里重录一遍
+- [x] 4 处调用点(工作台引导卡、机会空态、岗位页执行匹配、监测页新建)改为引导上传简历
+- [x] 页头画像下拉与「+ 新画像」按钮删除,换成自动分析状态 chip
+- [x] 后端三个会 500 的硬点:`monitor-tasks` 不再 `payload["career_profile_id"]` 直取
+      (该列 NOT NULL + 外键,不带就 500);`jobs/{id}/match` 与 `match-batch` 改为自动派生
+- [x] `/app` 与 `/app/{page}` 不再往模板注入模板根本不用的 profiles(每次渲染少一次查询)
+- [x] agent orchestrator 的 `job.match` 也改成自动派生,不再返回"请先创建画像"
+- 保留:`career_profiles` 表与两个外键、`match_service` 全部逻辑、`GET/POST/PATCH/DELETE /career-profiles`
+  端点(旧前端兼容),只是界面上不再有入口
+
+### Z5 内容质量修复(自动分析测试中暴露出来的真问题)
+- [x] `parse_salary_text`:`20-30K` 此前一律落到 `negotiable` → 匹配里"计薪周期不同"把薪资维度打到 0.4,
+      解释文案还直接打印出"期望(None)"。现按行业惯例(带 K/万 或金额 ≥1000)默认月薪,并只在识别出金额时才补
+- [x] 简历意向:`求职意向：AI Agent 开发 / FDE` 此前不识别(只认"意向岗位")→ 画像名退化成"长沙市 Agent"。
+      已补 求职意向/意向方向/求职方向/期望岗位;有意向时不再拼城市前缀
+- [x] 技能词典从 **18 条扩到约 100 条**(Docker/Kubernetes/FastAPI/PostgreSQL/Redis/RAG/向量数据库/
+      提示词工程/PyTorch/CI-CD/微服务…)。此前简历里的 Docker/K8s/FastAPI 全部"词典未收录",
+      差距分析根本算不出来
+- [x] 差距分析前自动 `import_skills_from_resume`(此前只有手动点按钮才写 `candidate_skills`,
+      导致准备度恒为 0%)
+- [x] 准备度**区分两个数**:「有材料证明」与「简历已声明待补证据」。
+      此前 0% + "待补 Python" 而 Python 明明写在简历里,看起来像系统没读简历
+- [x] `ai_config_service.chat()` 异常分支导入路径写错(`from ..security import sanitize_for_log`,
+      而 `security/__init__.py` 是空的)→ AI 调用失败会抛 ImportError 而不是回退规则
+
+### Z6 简历改成「个人主页式」卡片
+- [x] `resumeCardHtml()`:姓名/意向 → 城市·学历·期望薪资 → 技能标签 → 按 kind 分组(details)的
+      时间线经历(竖轴 + 圆点)→ 证书 → 页脚(解析置信度 / 待确认项 / 遮蔽提示)
+- [x] `resumeDetail` 改为「卡片在上、逐字段核对折叠在下」,原有修正入口保留
+- [x] 简历列表行改为显示 `意向 · 城市 · 经历 N 段`,不再是"字段:name,skills,..."这种库视图
+- [x] `RESUME_FIELD_LABELS` 补 `target_role`
+
+### Z7 本轮验证
+- [x] `tests/interceptor_test.js` **10/10**
+- [x] `_test_analysis.py` **25/25**(隔离数据目录 + 端口 8101,跑完自删):
+      新库无画像 → 上传简历 → 自动建画像(标题=简历意向)、导入岗位 → 自动触发分析、
+      五步全 ok、引擎如实标 `rule`、技能自动入库 9 项、词典未收录 0 项、重复导入不产生第二条画像
+- [x] `_visual_qa.py` 页面清单去掉 agent,新增简历卡片弹窗扫描
+- [ ] VM 部署 + 数据清零 + push
+
+### 仍未做(下一批)
+- [ ] **AI 参与匹配**(V.2):AI 目前只用于"结论解读",匹配打分仍是规则;两处结果需分别标注来源
+- [ ] 简历条目的**结构化编辑**(X.2):仍是单字段修正,经历不能逐段增删,技能不能标签式增删
+- [ ] 简历工坊 / 成长计划的半成品收口(Y)
+

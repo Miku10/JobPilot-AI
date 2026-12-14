@@ -106,17 +106,29 @@ async function refreshArm() {
   const btn = $("arm");
   if (!btn) return;
   const st = await chrome.runtime.sendMessage({ type: "status" });
-  const s = st && st.seen || {};
+  const s = (st && st.seen) || {};
+  const hooked = (s.hooked || 0) > 0;
+  const relayed = (s.relays || 0) > 0;
   if (st && st.armed) {
     btn.textContent = "结束旁听并入库";
     btn.className = "primary";
-    $("armState").innerHTML = `旁听中（${st.platform}）· 已缓冲 ${st.buffered} 条 · 已入库 ${st.count || 0} 条`
-      + `<br>拦截器共送来 <b>${s.total || 0}</b> 个响应，其中含岗位数据 <b>${s.matched || 0}</b> 个（${s.jobs || 0} 条）`
-      + ((st && st.error) ? `<br><b style="color:#b3261e">注册失败：${escapeHtml(st.error)}</b>` : "")
-      + ((s.total || 0) === 0
-          ? `<br><b>一个响应都没收到</b>：说明拦截器没装上或本页没发请求。`
-            + `请确认已在 chrome://extensions 里点过插件的刷新↻，然后<strong>刷新这个岗位页</strong>再看。`
-          : `<br>最近命中：${escapeHtml(s.lastUrl || "")}`);
+    let line = `旁听中（${st.platform}）· 已缓冲 ${st.buffered || 0} 条 · 已入库 ${st.count || 0} 条`
+      + `<br>钩子状态：拦截器${hooked ? "<b>已装上</b>" : "<b style=\"color:#b3261e\">未收到心跳</b>"}`
+      + ` · 中继${relayed ? "已装上" : "<b style=\"color:#b3261e\">未收到</b>"}`
+      + `<br>本页共看到 <b>${s.total || 0}</b> 个响应，命中岗位接口 <b>${s.hit || 0}</b> 个，解析出岗位 <b>${s.jobs || 0}</b> 条`
+      + ((st && st.error) ? `<br><b style="color:#b3261e">操作失败：${escapeHtml(st.error)}</b>` : "");
+    if (hooked && relayed && (s.total || 0) === 0) {
+      line += `<br>钩子都装上了、页面却没发匹配的接口请求：请确认本页是否真的在列表/详情页，`
+        + `或把地址栏里的接口 URL 发给我。`;
+    } else if (!hooked) {
+      line += `<br><b>拦截器没装上</b>：请在 chrome://extensions 里点插件右侧的刷新↻，`
+        + `然后<strong>重新打开本页</strong>再点一次旁听。`;
+    } else if ((s.hit || 0) === 0) {
+      line += `<br>钩子已装上但没有命中岗位接口。最近看到的：${escapeHtml(s.lastUrl || "无")}`;
+    } else {
+      line += `<br>最近命中：${escapeHtml(s.lastUrl || "")}`;
+    }
+    $("armState").innerHTML = line;
   } else {
     btn.textContent = "开始旁听本页接口（推荐）";
     btn.className = "ghost";

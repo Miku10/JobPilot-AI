@@ -126,13 +126,21 @@ def _guess_company_from_title(page_title: str) -> str:
 
 
 def _guess_company_from_text(text: str) -> str:
-    """从正文找公司行:含 公司/集团/科技/有限/银行/事务所 且是独立短行。"""
+    """从正文找公司行:必须是**带公司后缀的独立短行**。
+
+    此前只要含"科技"就算,于是把城市行「深圳·南山区·科技园」当成了公司名
+    (实测同一页面抓两次,一次得到"某某智能科技",一次得到"深圳·南山区·科技园",
+    公司维度不稳 → 去重失效 → 同一个岗位入库两条)。
+    """
     for line in (text or "").splitlines()[:60]:
-        s = line.strip(" \t-–—|·、,，")
+        s = line.strip(" \t-–—|、,，")
         if not (2 < len(s) <= 40):
             continue
-        if re.search(r"(有限公司|股份有限公司|集团|科技|银行|事务所|研究院)", s):
-            if not re.search(r"(要求|职责|描述|任职|岗位)", s):
+        # 含中点的是地址/城市行,不是公司名
+        if "·" in s or "•" in s:
+            continue
+        if re.search(r"(有限公司|股份有限公司|集团|银行|事务所|研究院|研究所|工作室|中心)", s):
+            if not re.search(r"(要求|职责|描述|任职|岗位|信息)", s):
                 return s
     return ""
 
@@ -187,9 +195,11 @@ def extract_fields(text: str, page_title: str, page_url: str) -> dict:
     title = re.sub(r"\s*(要求|职责|职位描述|JD|任职资格)\s*[:：]?\s*$", "", title).strip()
 
     company = ((parsed.get("company_name") or "").strip()
+               # 顺序很重要:正文里的结构化"公司信息"块最可靠,
+               # 页面标题和整页扫行都可能把城市/栏目当成公司名。
+               or _guess_company(text, page_title)
                or _guess_company_from_title(page_title)
-               or _guess_company_from_text(text)
-               or _guess_company(text, page_title))
+               or _guess_company_from_text(text))
 
     salary = job_service.parse_salary_text(parsed.get("salary_text"))
     if salary["min"] is None:
@@ -484,13 +494,9 @@ def capture_job(user_id: str, payload: dict) -> dict:
                      detail=f"host={norm_host} source={source_name} title={fields['title'][:40]}",
                      actor="user")
 
-    # 采集即匹配(与手动导入一致)
-    profiles = [p["id"] for p in _profile_ids(user_id)]
-    if profiles:
-        from ..worker import runner
-        runner.enqueue("job_match", {"career_profile_id": profiles[0], "user_id": user_id,
-                                     "job_ids": [job_id]},
-                       idempotency_key=f"jobmatch:{job_id}:{profiles[0]}")
+    # 采集即匹配 —— 已改为由调用方排入**完整分析链**
+    # (main.py 的 _enqueue_analysis:画像→匹配→差距→市场→解读)。
+    # 这里再单独排一条 job_match 只会让同一个岗位被匹配两遍。
 
     # 一页多岗位(实测:中级+高级平台运维工程师)时,第 2 段起分别入库
     extra_jobs = []
@@ -538,9 +544,11 @@ def capture_job(user_id: str, payload: dict) -> dict:
         "capture_host": norm_host,
         "capture_client": client,
         "authorization_basis": AUTH_BASIS,
-        "matched_queued": bool(profiles),
-        "note": ("已采集到本机岗位库;平台第三方工具许可待确认,仅用于个人求职辅助。"
-                 if status == "captured" else "该岗位已存在,已更新采集时间与来源。"),
+        # 分析链由调用方(main.py 的 _enqueue_analysis)在入库后统一排队,
+        # 所以这里恒为 True:采集完成 = 分析已排队,不需要用户再点。
+        "matched_queued": True,
+        "note": ("已采集到本机岗位库,并已排队自动分析;平台第三方工具许可待确认,仅用于个人求职辅助。"
+                 if status == "captured" else "该岗位已存在,已更新采集时间与来源,并重新排队分析。"),
     }
 
 
@@ -578,11 +586,6 @@ def _dedupe(company: str, title: str, city: str | None, period: str, host: str =
         norm_company = f"@{(host or 'unknown').lower()}"
     raw = f"{norm_company}|{(title or '').strip().lower()}|{city or ''}|{period}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
-
-
-def _profile_ids(user_id: str) -> list[dict]:
-    from . import profile_service
-    return [{"id": p["id"]} for p in profile_service.list_profiles(user_id)]
 
 
 def capture_history(user_id: str, limit: int = 20) -> list[dict]:

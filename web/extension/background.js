@@ -116,7 +116,11 @@ let buffer = [];
 // 诊断:无论是否在旁听期,都统计拦截器实际送来了多少个响应。
 // 此前未旁听时直接 ignored 丢弃且不留痕,导致"缓冲 0 条"无法区分
 // 是页面没发请求、还是拦截器压根没装上。
-let seen = { total: 0, matched: 0, jobs: 0, lastUrl: "", lastAt: 0 };
+// total = 拦截器看到的响应数;hit = 命中岗位接口的响应数;matched = 真解析出岗位的响应数。
+// hooked/relays 是"钩子是否装上"的独立证据:此前只有 total,为 0 时无法判断是没注入
+// 还是页面没发匹配请求,排查来回多花了两轮。
+let seen = { total: 0, hit: 0, matched: 0, jobs: 0, hooked: 0, relays: 0,
+             hookedHref: "", lastUrl: "", lastAt: 0 };
 
 const ALIASES = {
   job_id: ["encryptJobId", "jobId", "id", "positionId"],
@@ -175,8 +179,7 @@ function extractJobs(obj) {
 }
 
 async function flush() {
-  if (!buffer.length || !arm) return 0;
-  const cfg = await getConfig();
+  if (!buffer.length || !arm) return 0;  const cfg = await getConfig();
   if (!cfg.token) return 0;
   const items = buffer.splice(0, buffer.length);
   const base = String(cfg.endpoint || "").replace(/\/+$/, "");
@@ -197,51 +200,56 @@ async function flush() {
   }
 }
 
+const FRESH_SEEN = () => ({ total: 0, hit: 0, matched: 0, jobs: 0, hooked: 0, relays: 0,
+                            hookedHref: "", lastUrl: "", lastAt: 0 });
+
+function onEvent(msg, sendResponse) {
+  const kind = String(msg.kind || "resp");
+  if (kind === "hook") {
+    seen.hooked += 1;
+    seen.hookedHref = String(msg.href || "").slice(0, 200);
+    sendResponse({ ok: true });
+    return;
+  }
+  if (kind === "relay") {
+    seen.relays += 1;
+    sendResponse({ ok: true });
+    return;
+  }
+  seen.total += 1;
+  if (msg.hit) seen.hit += 1;
+  seen.lastUrl = String(msg.url || "").slice(0, 160);
+  seen.lastAt = Date.now();
+  const recs = extractJobs(msg.json);
+  if (recs.length) { seen.matched += 1; seen.jobs += recs.length; }
+  if (recs.length && arm) {
+    buffer.push(...recs);
+    if (buffer.length >= 30) flush();
+  }
+  sendResponse({ ok: true, buffered: buffer.length });
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
-  if (msg.type === "api_payload") {
-    seen.total += 1;
-    seen.lastUrl = String(msg.url || "").slice(0, 160);
-    seen.lastAt = Date.now();
-    const recs = extractJobs(msg.json);
-    if (recs.length) { seen.matched += 1; seen.jobs += recs.length; }
-    if (!arm) { sendResponse({ ok: true, ignored: true, seen: seen.total }); return; }
-    if (recs.length) {
-      buffer.push(...recs);
-      if (buffer.length >= 30) flush();
-    }
-    sendResponse({ ok: true, buffered: buffer.length });
-    return true;
-  }
+  if (msg.type === "jp_evt") { onEvent(msg, sendResponse); return true; }
+  // 兼容旧版 relay.js(用户没刷新插件时仍在用)
+  if (msg.type === "api_payload") { onEvent(msg, sendResponse); return true; }
   if (msg.type === "arm") {
     arm = { platform: msg.platform || "boss", siteName: msg.siteName || "",
             started: Date.now(), count: 0 };
     buffer = [];
-    seen = { total: 0, matched: 0, jobs: 0, lastUrl: "", lastAt: 0 };
-    // 实测:manifest 里 content_scripts 的 world:"MAIN" 在用户环境未生效
-    // (弹窗显示"拦截器共送来 0 个响应",而 BOSS 加载时必然调用 joblist.json)。
-    // 改为运行时动态注册,并强制重载当前标签页 —— 保证钩子早于页面发请求。
-    (async () => {
-      const JOB_MATCHES = ["https://www.zhipin.com/*", "https://*.zhipin.com/*",
-                           "https://www.zhaopin.com/*", "https://*.zhaopin.com/*",
-                           "https://*.yupao.com/*", "https://*.yupaojz.com/*"];
-      try {
-        await chrome.scripting.unregisterContentScripts({ ids: ["jp-interceptor", "jp-relay"] })
-          .catch(() => {});
-        await chrome.scripting.registerContentScripts([
-          { id: "jp-interceptor", matches: JOB_MATCHES, js: ["interceptor.js"],
-            runAt: "document_start", world: "MAIN", allFrames: false },
-          { id: "jp-relay", matches: JOB_MATCHES, js: ["relay.js"],
-            runAt: "document_start", world: "ISOLATED", allFrames: false },
-        ]);
-        if (msg.tabId) {
-          await chrome.tabs.reload(msg.tabId, { bypassCache: true });
-        }
-      } catch (e) {
-        // 注册失败必须让用户看见,否则又是"静默 0 条"
-        arm.error = String(e && e.message || e);
-      }
-    })();
+    seen = FRESH_SEEN();
+    // 钩子来自 manifest 的静态 content_scripts(world:MAIN 已确认可用),
+    // 但必须重载一次页面:保证钩子比页面自己的首次接口请求更早装上。
+    // 上一轮用 chrome.scripting.registerContentScripts 动态注册是错的方向 ——
+    // 动态注册要求 hosts 授权,而插件只申请了 127.0.0.1,所以静默失败。
+    if (msg.tabId) {
+      chrome.tabs.reload(msg.tabId, { bypassCache: true }).catch((e) => {
+        arm.error = "无法重载页面:" + (e && e.message || e);
+      });
+    } else {
+      arm.error = "读不到当前标签页,请在本页重新点击";
+    }
     sendResponse({ ok: true });
     return true;
   }

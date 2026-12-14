@@ -193,6 +193,38 @@ CREATE TABLE IF NOT EXISTS learning_resources (
     freshness_checked_at TEXT,
     created_at TEXT NOT NULL
 );
+
+-- 自动分析链的运行记录:采集/导入之后后台自动跑完整条分析,
+-- 用户不需要逐个点按钮。界面只读这张表来展示"正在分析/已完成/用的哪条引擎"。
+CREATE TABLE IF NOT EXISTS analysis_runs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued','running','succeeded','partial','failed')),
+    engine TEXT NOT NULL DEFAULT 'rule' CHECK (engine IN ('rule','ai','mixed')),
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    error TEXT,
+    started_at TEXT,
+    finished_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_analysis_runs_user ON analysis_runs(user_id, created_at);
+
+-- 每条结论的人话解读。engine 字段是硬约束:规则算出来的绝不标成 AI。
+CREATE TABLE IF NOT EXISTS analysis_insights (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES analysis_runs(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    subject TEXT,
+    text TEXT NOT NULL,
+    engine TEXT NOT NULL CHECK (engine IN ('rule','ai')),
+    model TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_analysis_insights_run ON analysis_insights(run_id);
 """
 
 

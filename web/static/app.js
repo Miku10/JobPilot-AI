@@ -74,11 +74,10 @@ function esc(s) {
 }
 
 const NAV_TITLES = {
-  dashboard: ["工作台", "今天的关键机会与任务状态"],
-  jobs: ["岗位发现", "统一岗位库 · 来源透明 · 手动导入即匹配"],
+  dashboard: ["工作台", "岗位进来后自动分析;你只需要看结果"],
+  jobs: ["岗位发现", "统一岗位库 · 来源透明 · 采集后自动匹配"],
   monitors: ["监测任务", "仅已授权来源可后台自动访问;手动导入按新导入即匹配"],
-  agent: ["AI Agent", "只调用白名单工具;外部动作需要你审批"],
-  resumes: ["我的简历", "上传 PDF/DOCX/TXT;低置信度字段需人工确认"],
+  resumes: ["我的简历", "上传即自动解析;内容直接用于匹配,不需要再抄一遍"],
   progress: ["求职进度", "投递状态由你确认;系统不会把打开链接误记为已投递"],
   sources: ["数据连接", "连接状态可审计;不提供 Cookie/密码输入"],
   settings: ["设置与隐私", "系统自检 · 数据导出与删除"],
@@ -209,7 +208,7 @@ async function copyTextSmart(text, hintAfter) {
 }
 
 // ---------- 路由 ----------
-const PAGE_KEYS = ["dashboard", "jobs", "monitors", "agent", "resumes", "progress",
+const PAGE_KEYS = ["dashboard", "jobs", "monitors", "resumes", "progress",
                    "sources", "settings", "market", "career", "growth", "workshop"];
 
 function pageFromPath() {
@@ -242,32 +241,112 @@ window.addEventListener("DOMContentLoaded", async () => {
   });
 });
 
+// 自动分析状态:采集/导入后由后台跑,这里只读结果。
+// 不再有「AI Agent」页 —— 用户不需要下指令,也不需要点按钮启动分析链。
+function analysisChipHtml(res) {
+  const run = res && res.run;
+  const ai = (res && res.ai) || { configured: false };
+  const busy = run && ["queued", "running"].includes(run.status);
+  const engine = !run ? "还未运行"
+    : run.engine === "ai" ? "AI 解读"
+    : run.engine === "mixed" ? "规则 + AI"
+    : "规则统计";
+  const when = run ? fmtTime(run.finished_at || run.started_at) : "岗位进来后自动开始";
+  const ok = run && run.summary ? (run.summary.hard_passed || 0) : 0;
+  return `<div class="analysis-chip${busy ? " busy" : ""}">
+      <i class="dot${busy ? " pulse" : ""}"></i>
+      <div class="analysis-chip-text">
+        <strong>${busy ? "正在分析…" : esc(engine)}</strong>
+        <small>${esc(when)}${run ? ` · 符合硬条件 ${ok} 个` : ""}${ai.configured ? " · AI 已配置" : " · 未配置 AI"}</small>
+      </div>
+      <button class="btn btn-quiet btn-sm" onclick="rerunAnalysis(this)" title="采集或导入后会自动分析,通常不必手动点">重跑</button>
+    </div>`;
+}
+
+async function loadAnalysis() {
+  state.analysis = await api("GET", "/analysis/latest")
+    .catch(() => state.analysis || { run: null, ai: { configured: false } });
+  return state.analysis;
+}
+
+// 分析链每一步的中文名(顺序即后端执行顺序)
+const ANALYSIS_STEPS = {
+  profile: "求职档案", match: "批量匹配", gap: "差距分析",
+  market: "市场聚合", insights: "结论解读",
+};
+
+function analysisBandHtml(res) {
+  const run = res && res.run;
+  const ai = (res && res.ai) || { configured: false };
+  if (!run) {
+    return `<div class="empty-state" style="padding:var(--s5) 0">
+      <strong>还没有分析结果</strong>
+      <div class="micro" style="margin-top:6px">采集或导入一个岗位后会自动开始,不需要点按钮。</div>
+      <div class="row-actions" style="justify-content:center;margin-top:12px;flex-wrap:wrap">
+        <button class="btn btn-primary btn-sm" onclick="openPasteModal()">粘贴一个岗位</button>
+        <button class="btn btn-secondary btn-sm" onclick="syncPublicJobs(this)">同步公开岗位</button>
+      </div></div>`;
+  }
+  const steps = run.steps || [];
+  const sm = run.summary || {};
+  const mk = sm.market || {};
+  const busy = ["queued", "running"].includes(run.status);
+  const engine = run.engine === "ai" ? "AI 解读"
+    : run.engine === "mixed" ? "规则统计 + AI 解读" : "规则统计";
+  return `
+    <div class="analysis-flow">${steps.map((s) => `
+      <div class="analysis-step ${s.status === "ok" ? "ok" : "bad"}">
+        <i></i><strong>${esc(ANALYSIS_STEPS[s.name] || s.name)}</strong>
+        <small>${s.status === "ok" ? `${s.ms}ms` : "失败"}</small>
+      </div>`).join("")}</div>
+    <div class="analysis-meta">
+      <span class="tag ${run.engine === "rule" ? "gray" : "green"}">${esc(busy ? "进行中" : engine)}</span>
+      <span class="tag gray">${esc(fmtTime(run.finished_at || run.started_at))}</span>
+      <span class="tag gray">匹配 ${sm.matched || 0} · 符合硬条件 ${sm.hard_passed || 0}</span>
+      ${mk.sample_jobs != null ? `<span class="tag gray">市场样本 ${mk.sample_jobs} 条 / ${mk.window_days || 30} 天</span>` : ""}
+      ${ai.configured ? "" : '<span class="tag yellow">未配置 AI:以下为规则结果</span>'}
+    </div>
+    <div class="insight-list">
+      ${(run.insights || []).map((i) => `
+        <div class="insight-row">
+          <span class="tag ${i.engine === "ai" ? "green" : "gray"}">${i.engine === "ai" ? "AI" : "规则"}</span>
+          <div><strong>${esc(i.subject || "")}</strong><div class="note">${esc(i.text || "")}</div></div>
+        </div>`).join("") || '<p class="note">这次没有产生结论。</p>'}
+    </div>
+    ${(mk.limitations || []).length
+      ? `<div class="source-status-note">${(mk.limitations || []).map((l) => esc(l)).join(" · ")}</div>` : ""}
+  `;
+}
+
+window.rerunAnalysis = async function (btn) {
+  if (btn) { btn.disabled = true; btn.textContent = "已排队"; }
+  try {
+    await api("POST", "/analysis/run", { force: true });
+    toast("已排队;分析在后台进行,结果会自动出现");
+    setTimeout(async () => { await loadAnalysis(); const cur = pageFromPath(); renderPage(cur); }, 2500);
+  } catch (e) {
+    toast(e.message);
+    if (btn) { btn.disabled = false; btn.textContent = "重跑"; }
+  }
+};
+
 async function renderPage(page) {
   document.querySelectorAll(".side-link").forEach((b) => b.classList.toggle("active", b.dataset.nav === page));
   const [title, subtitle] = NAV_TITLES[page] || [page, ""];
-  const profileSel = state.profiles.length
-    ? `<select id="profileSwitch" class="select-sm" aria-label="切换求职目标">
-        ${state.profiles.map((p) => `<option value="${p.id}" ${p.id === state.currentProfileId ? "selected" : ""}>${esc(p.title)} · ${p.profile_type === "blue_collar" ? "蓝领" : p.profile_type === "hybrid" ? "混合" : "白领"}</option>`).join("")}
-       </select>
-       <button class="btn btn-secondary btn-sm" id="newProfileBtn">+ 新画像</button>`
-    : `<button class="btn btn-primary btn-sm" id="newProfileBtn">+ 创建第一个求职画像</button>`;
+  const analysis = await loadAnalysis();
   document.getElementById("mainContent").innerHTML = `
     <div class="page-head">
       <div><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div>
-      <div class="page-actions">${profileSel}</div>
+      <div class="page-actions">${analysisChipHtml(analysis)}</div>
     </div>
     <div id="pageBody"></div>
   `;
-  const sw = document.getElementById("profileSwitch");
-  if (sw) sw.addEventListener("change", () => { state.currentProfileId = sw.value; renderPage(page); });
-  const np = document.getElementById("newProfileBtn");
-  if (np) np.addEventListener("click", openProfileModal);
   // 深链同步(不触发整页刷新)
   if (location.pathname !== `/app/${page}`) {
     history.replaceState(null, "", page === "dashboard" ? "/app" : `/app/${page}`);
   }
   const renderers = {
-    dashboard: renderDashboard, jobs: renderJobs, monitors: renderMonitors, agent: renderAgent,
+    dashboard: renderDashboard, jobs: renderJobs, monitors: renderMonitors,
     resumes: renderResumes, progress: renderProgress, sources: renderSources, settings: renderSettings,
     market: renderMarket, career: renderCareer, growth: renderGrowth, workshop: renderWorkshop,
   };
@@ -279,87 +358,65 @@ async function renderPage(page) {
   }
 }
 
-// ---------- 画像(内容自动取自简历解析,用户只确认/修改) ----------
+// ---------- 求职档案(只读) ----------
+// 用户 2026-12-14:"画像这个问题,多余了。"
+// 它不再是一个要用户创建/填写的东西:简历解析后由后台自动派生一条,匹配直接用它。
+// 这里只保留一个**只读视图**,让人能看见"系统从我简历里读到了什么";
+// 要改就去改简历,不在这里重录一遍。
 async function openProfileModal() {
   const draft = await api("GET", "/career-profiles/draft").catch(() => ({ available: false }));
-  const d = draft.available ? draft : null;
-  const prov = (d && d.field_provenance) || {};
-  const badge = (key) => {
-    const p = prov[key];
-    if (!p) return "";
-    const conf = p.confidence != null ? `${Math.round(p.confidence * 100)}%` : "—";
-    const need = p.review_status === "needs_review" ? ' <span class="tag yellow">待确认</span>' : "";
-    return `<div class="micro" style="margin-top:4px">来自简历解析 · 置信 ${conf}${need}</div>`;
+  const profile = (state.profiles || [])[0] || null;
+  if (!draft.available && !profile) {
+    openModal(`
+      <div class="modal-head"><h3>还没有求职档案</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+      <p class="note">求职档案由简历自动生成:上传一份简历后,技能、经历、期望城市与薪资会自动读出来,
+        并直接用于岗位匹配 —— 你不需要再填一遍。</p>
+      <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">稍后</button>
+        <button class="btn btn-primary" onclick="closeModal();renderPage('resumes')">去上传简历</button></div>
+    `);
+    return;
+  }
+  const p = profile || {};
+  const prefs = p.preferences || {};
+  const skills = (p.skills || []).slice(0, 24);
+  const exp = (p.experience || []).slice(0, 6);
+  const certs = (p.certificates || []).map((c) => (typeof c === "string" ? c : c && c.name)).filter(Boolean);
+  const cities = (prefs.cities || []).join(" / ") || "未识别";
+  const salary = prefs.salary_min ? `≥ ${prefs.salary_min} 元/${prefs.salary_period === "year" ? "年" : prefs.salary_period === "day" ? "天" : "月"}` : "未识别";
+  const typeLabel = p.profile_type === "blue_collar" ? "蓝领 / 技能型" : p.profile_type === "hybrid" ? "白领 + 蓝领" : "白领 / 专业人才";
+  const provenance = (draft && draft.field_provenance) || {};
+  const confOf = (k) => {
+    const meta = provenance[k];
+    if (!meta || meta.confidence == null) return "";
+    return `<span class="tag gray">置信 ${Math.round(meta.confidence * 100)}%</span>`;
   };
-  const split = (v) => String(v || "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
-  const cities = d ? (d.preferences.cities || []).join(", ") : "";
-  const salaryMin = d && d.preferences.salary_min != null ? d.preferences.salary_min : "";
-  const salaryPeriod = d && d.preferences.salary_period ? d.preferences.salary_period : "month";
   openModal(`
-    <div class="modal-head"><h3>${d ? "确认求职画像" : "新建求职画像"}</h3><button class="modal-close" onclick="closeModal()">×</button></div>
-    ${d ? `<div class="callout" style="margin-bottom:var(--s4)"><strong>${esc(d.note)}</strong>
-        <div class="micro" style="margin-top:4px">来源:${esc(d.source.resume_name)} · 职业类型已按简历内容自动判断</div></div>`
-      : '<p class="note">还没有已解析的简历,以下需要你手动填写;上传简历后这些内容会自动带出。</p>'}
-    <div class="field"><label for="pfTitle">画像名称 *</label>
-      <input type="text" id="pfTitle" value="${esc(d ? d.title : "")}" placeholder="例如:深圳 AI 产品经理 / 东莞周边电工"/>${badge("skills")}</div>
-    <div class="field"><label for="pfType">职业类型 *</label>
-      <select id="pfType">
-        <option value="white_collar" ${d && d.profile_type === "white_collar" ? "selected" : ""}>白领 / 专业人才</option>
-        <option value="blue_collar" ${d && d.profile_type === "blue_collar" ? "selected" : ""}>蓝领 / 技能型</option>
-        <option value="hybrid">两者都要</option>
-      </select></div>
-    <div class="field"><label for="pfSkills">技能 / 工种(逗号分隔)</label>
-      <input type="text" id="pfSkills" value="${esc(d ? d.skills.join(", ") : "")}" placeholder="例如:Python, 产品设计 或 电工, 低压电工证"/>${badge("skills")}</div>
-    <div class="two-col">
-      <div class="field"><label for="pfCities">期望城市(逗号分隔)</label>
-        <input type="text" id="pfCities" value="${esc(cities)}" placeholder="深圳, 东莞"/>${badge("expected_city")}</div>
-      <div class="field"><label for="pfSalaryMin">期望最低薪资 + 周期</label>
-        <div class="row-actions">
-          <input type="number" id="pfSalaryMin" value="${salaryMin}" placeholder="18000"/>
-          <select id="pfSalaryPeriod">
-            <option value="month" ${salaryPeriod === "month" ? "selected" : ""}>元/月</option>
-            <option value="day" ${salaryPeriod === "day" ? "selected" : ""}>元/天</option>
-            <option value="year" ${salaryPeriod === "year" ? "selected" : ""}>元/年</option>
-          </select>
-        </div>${badge("expected_salary")}</div>
+    <div class="modal-head"><h3>求职档案(来自简历,只读)</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+    <div class="callout" style="margin-bottom:var(--s4)">
+      <strong>这份档案是系统从你的简历里读出来的</strong>
+      <div class="micro" style="margin-top:4px">匹配、差距分析、成长计划都用它。要改内容请直接改简历后重新上传,不需要在这里再填一遍。</div>
     </div>
-    <div class="field"><label for="pfExclude">硬性排除(可选,逗号分隔:命中即不推荐)</label>
-      <input type="text" id="pfExclude" placeholder="例如:中介, 培训贷"/></div>
-    <p class="note">带"待确认"的字段置信度较低,请核对后保存;简历里的证书、经历、学历会随画像一并保留,不需要重填。</p>
-    <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">取消</button><button class="btn btn-primary" id="pfSave">${d ? "确认并保存" : "创建画像"}</button></div>
+    <div class="profile-archive">
+      <div class="archive-row"><span>求职目标</span><b>${esc(p.title || "未识别")}</b></div>
+      <div class="archive-row"><span>职业类型</span><b>${esc(typeLabel)}</b></div>
+      <div class="archive-row"><span>期望城市</span><b>${esc(cities)} ${confOf("expected_city")}</b></div>
+      <div class="archive-row"><span>期望薪资</span><b>${esc(salary)} ${confOf("expected_salary")}</b></div>
+    </div>
+    <div class="field"><label>技能 ${confOf("skills")}</label>
+      <div class="tag-cloud">${skills.length ? skills.map((s) => `<span class="tag">${esc(s)}</span>`).join("") : '<span class="note">简历里没有识别到技能</span>'}</div></div>
+    ${certs.length ? `<div class="field"><label>证书</label><div class="tag-cloud">${certs.map((c) => `<span class="tag gray">${esc(c)}</span>`).join("")}</div></div>` : ""}
+    <div class="field"><label>经历 ${confOf("experience")}</label>
+      ${exp.length ? exp.map((e) => `
+        <div class="archive-exp">
+          <strong>${esc(e.org || "未识别单位")}</strong>
+          <span class="note">${esc([e.role, e.period].filter(Boolean).join(" · ") || "")}</span>
+        </div>`).join("") : '<span class="note">简历里没有识别到经历</span>'}
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" onclick="closeModal()">关闭</button>
+      <button class="btn btn-primary" onclick="closeModal();renderPage('resumes')">去我的简历修改</button>
+    </div>
   `);
-  document.getElementById("pfSave").onclick = async () => {
-    try {
-      const payload = {
-        title: document.getElementById("pfTitle").value,
-        profile_type: document.getElementById("pfType").value,
-        skills: split(document.getElementById("pfSkills").value),
-        preferences: {
-          cities: split(document.getElementById("pfCities").value),
-          salary_min: Number(document.getElementById("pfSalaryMin").value) || null,
-          salary_period: document.getElementById("pfSalaryPeriod").value,
-        },
-        constraints: {
-          exclude_keywords: split(document.getElementById("pfExclude").value),
-        },
-      };
-      if (!payload.title.trim()) throw new Error("请填写画像名称");
-      if (d) {
-        // 解析带出的信息不丢失(用户没改就沿用)
-        payload.certificates = d.certificates;
-        payload.experience = d.experience;
-        payload.education = d.education;
-        payload.summary = d.summary;
-        payload.source_resume_ids = d.source_resume_ids;
-      }
-      const p = await api("POST", "/career-profiles", payload);
-      state.profiles = await api("GET", "/career-profiles");
-      state.currentProfileId = p.id;
-      closeModal();
-      toast("画像已保存");
-      renderPage("dashboard");
-    } catch (e) { toast(e.message); }
-  };
 }
 
 // ---------- 工作台(原型同款组件结构) ----------
@@ -386,8 +443,8 @@ async function renderDashboard() {
   const sourceLogo = (s) => `<div class="source-logo ${s.name.includes("公共") ? "green" : s.name.includes("鱼泡") ? "orange" : ""}">${esc(s.name.slice(0, 1))}</div>`;
   body.innerHTML = `
     ${!state.profiles.length ? `<div class="card panel callout" style="margin-bottom:var(--s4);display:flex;align-items:center;gap:var(--s4);flex-wrap:wrap">
-      <div style="flex:1;min-width:200px"><strong>开始使用</strong> · 先创建求职画像(白领/蓝领),再同步或导入岗位,系统会生成带解释的匹配结果。</div>
-      <button class="btn btn-primary btn-sm" onclick="openProfileModal()">创建画像</button></div>` : ""}
+      <div style="flex:1;min-width:200px"><strong>先放一份简历</strong> · 系统会从简历自动建立求职档案;岗位一进来就自动匹配,不需要你逐项填写。</div>
+      <button class="btn btn-primary btn-sm" onclick="renderPage('resumes')">去上传简历</button></div>` : ""}
     <div class="stat-grid">
       <div class="card stat-card"><div class="stat-top">岗位库总数</div><div class="stat-number">${activeJobs.length}</div><div class="stat-foot">当前有效岗位</div></div>
       <div class="card stat-card"><div class="stat-top">符合硬条件</div><div class="stat-number">${matches.filter(m => m.hard_passed).length}</div><div class="stat-foot">来自当前求职目标</div></div>
@@ -396,11 +453,8 @@ async function renderDashboard() {
     </div>
     <div class="overview-grid">
       <section class="card panel">
-        <div class="agent-banner">
-          <div><h3>让 JobPilot 帮你找下一份工作</h3><p>说出你的目标,Agent 会拆解任务、匹配岗位并准备下一步。</p></div>
-          <div class="agent-badge">✦</div>
-        </div>
-        <div class="agent-input"><input type="text" id="quickAgentInput" placeholder="例如:找深圳 18K 以上的 AI 产品经理岗位..."/><button id="quickAgentSend">开始分析 →</button></div>
+        <div class="panel-head"><h3>自动分析</h3><button class="text-link" onclick="rerunAnalysis(this)">重新分析 ↗</button></div>
+        ${analysisBandHtml(state.analysis)}
         <div class="panel-head" style="margin-top:var(--s5)"><h3>为你发现的机会</h3><button class="text-link" data-nav="jobs">查看全部岗位 ↗</button></div>
         <div class="job-list">${recommends.length ? recommends.map(({ m, j }) => jobCardHtml(m, j)).join("") : `<div class="empty-state">
               <strong style="font-size:13.5px">这里还没有内容</strong>
@@ -408,7 +462,7 @@ async function renderDashboard() {
               <div class="row-actions" style="justify-content:center;margin-top:12px;flex-wrap:wrap">
                 <button class="btn btn-primary btn-sm" onclick="syncPublicJobs(this)">同步公开岗位</button>
                 <button class="btn btn-secondary btn-sm" onclick="openPasteModal()">粘贴一个岗位</button>
-                <button class="btn btn-quiet btn-sm" onclick="openProfileModal()">创建求职画像</button>
+                <button class="btn btn-quiet btn-sm" onclick="renderPage('resumes')">上传简历</button>
               </div>
               <div class="micro" style="margin-top:10px">在任意招聘页 Ctrl+A / Ctrl+C,回到这里按 <b>Ctrl+V</b> 会直接弹出采集窗。</div>
               <div class="micro" style="margin-top:4px">匹配分是辅助筛选信号,不代表录用概率。</div>
@@ -429,20 +483,6 @@ async function renderDashboard() {
           <div class="timeline-content"><strong>${esc(m.name)}</strong><p>${m.status === "active" ? "运行中 · 手动导入驱动" : esc(m.status)}</p></div></div></div>`).join("") : '<p class="note">暂无监测任务。</p>'}
       </aside>
     </div>`;
-  const send = async () => {
-    const input = document.getElementById("quickAgentInput");
-    const goal = (input.value || "").trim();
-    if (!goal) { toast("先描述你的目标"); return; }
-    input.value = "";
-    renderPage("agent").then(() => {
-      const ai = document.getElementById("agentInput");
-      if (ai) { ai.value = goal; document.getElementById("agentSend").click(); }
-    });
-  };
-  const sendBtn = document.getElementById("quickAgentSend");
-  if (sendBtn) sendBtn.onclick = send;
-  const qi = document.getElementById("quickAgentInput");
-  if (qi) qi.addEventListener("keydown", (e) => { if (e.key === "Enter") send(); });
   bindNavLinks(body);
 }
 
@@ -589,7 +629,10 @@ async function renderJobs() {
   document.getElementById("fPaste").onclick = () => openPasteModal();
   document.getElementById("fSyncPublic").onclick = (e) => syncPublicJobs(e.currentTarget);
   document.getElementById("fRunMatch").onclick = async () => {
-    if (!state.currentProfileId) { toast("请先创建求职画像"); return openProfileModal(); }
+    if (!state.currentProfileId) {
+      toast("先上传简历,系统会自动建立求职档案");
+      return renderPage("resumes");
+    }
     toast("匹配任务执行中…");
     const jobs = await api("GET", "/jobs?limit=50").catch(() => []);
     await api("POST", "/jobs/match-batch", { career_profile_id: state.currentProfileId, job_ids: jobs.map((j) => j.id) }).catch((e) => toast(e.message));
@@ -792,7 +835,10 @@ async function renderMonitors() {
         </div>`).join("") : '<div class="empty-state">暂无监测任务。创建后仅授权来源进入自动调度;其余按导入事件驱动。</div>'}
     </div>`;
   document.getElementById("newMonitor").onclick = () => {
-    if (!state.profiles.length) { toast("请先创建求职画像"); return openProfileModal(); }
+    if (!state.profiles.length) {
+      toast("先上传简历,系统会自动建立求职档案");
+      return renderPage("resumes");
+    }
     openModal(`
       <div class="modal-head"><h3>新建监测任务</h3><button class="modal-close" onclick="closeModal()">×</button></div>
       <div class="field"><label>任务名称 *</label><input type="text" id="mtName" placeholder="例如:每天早上看深圳 AI 岗位"/></div>
@@ -827,142 +873,24 @@ window.setMonitor = async function (id, status) {
   catch (e) { toast(e.message); }
 };
 
-// ---------- AI Agent ----------
-async function renderAgent() {
-  const body = document.getElementById("pageBody");
-  const [tasks, approvals] = await Promise.all([api("GET", "/agent/tasks").catch(() => []), api("GET", "/approvals?status=pending").catch(() => [])]);
-  body.innerHTML = `
-    <div class="agent-layout">
-      <section class="card chat-panel">
-        <div class="chat-header">
-          <div class="agent-badge" style="width:34px;height:34px">✦</div>
-          <div><strong>JobPilot Agent</strong><small><span class="dot"></span> 就绪 · 等待你的求职指令</small></div>
-        </div>
-        <div class="chat-body" id="chatBody">
-          <div class="chat-msg bot">你好!我是 JobPilot Agent。我可以搜索岗位库、计算并解释匹配、准备投递草稿、查询市场与差距。<br><br>涉及发送消息、正式投递或外发简历时,我会先请求你的确认。</div>
-          <div id="chatLog"></div>
-        </div>
-        <div class="chat-input-wrap">
-          <div class="chat-input">
-            <input type="text" id="agentInput" placeholder="描述你的求职目标或想让我完成的任务..."/>
-            <button id="agentSend">发送 ↗</button>
-          </div>
-          <div class="micro" style="margin-top:8px">按 Enter 发送 · Agent 只调用白名单工具,外部动作需你确认</div>
-        </div>
-      </section>
-      <aside>
-        <div class="card panel">
-          <div class="panel-head"><h3>你可以这样说</h3></div>
-          <button class="suggestion" data-prompt="帮我找深圳 18K 以上的 AI 产品经理岗位">帮我找深圳 AI 产品经理岗位</button>
-          <button class="suggestion" data-prompt="看看现在市场行情怎么样">查看市场行情与技能趋势</button>
-          <button class="suggestion" data-prompt="我和目标岗位差距在哪">分析我和目标岗位的差距</button>
-          <button class="suggestion" data-prompt="帮我给 HR 发送简历">请求外发简历(需审批)</button>
-        </div>
-        <div class="card panel" style="margin-top:14px">
-          <div class="panel-head"><h3>待审批(${approvals.length})</h3></div>
-          ${approvals.length ? approvals.map((a) => `
-            <div class="settings-row">
-              <div><strong>${esc(a.action_type)}</strong><p>${esc(a.risk_level)} · ${fmtTime(a.requested_at)}</p></div>
-              <div style="display:flex;gap:8px">
-                <button class="btn btn-primary btn-sm" onclick="decide('${a.id}',true)">同意</button>
-                <button class="btn btn-danger btn-sm" onclick="decide('${a.id}',false)">拒绝</button>
-              </div>
-            </div>`).join("") : '<div class="empty-state" style="padding:20px 12px">暂无待审批事项。外部动作会在这里等待你的确认。</div>'}
-        </div>
-        <div class="card panel" style="margin-top:14px">
-          <div class="panel-head"><h3>最近任务</h3></div>
-          ${tasks.length ? tasks.slice(0, 5).map((t) => `
-            <div class="timeline"><div class="timeline-item"><span class="timeline-time">${fmtClock(t.created_at)}</span><i class="timeline-dot"></i>
-              <div class="timeline-content"><strong>${esc((t.goal_text || t.goal || "").slice(0, 22))}</strong>
-              <p>${t.plan.map((s) => esc(toolLabel(s.tool))).join(" → ")} · ${t.status === "succeeded" ? "完成" : t.status === "failed" ? "失败" : t.status === "running" ? "执行中" : esc(t.status)}</p></div></div></div>`).join("")
-            : '<div class="empty-state" style="padding:20px 12px">暂无任务记录。</div>'}
-          <button class="text-link" style="margin-top:8px" onclick="renderPage('agent')">刷新记录 ↗</button>
-        </div>
-      </aside>
-    </div>`;
-  const send = async () => {
-    const input = document.getElementById("agentInput");
-    const goal = input.value.trim();
-    if (!goal) return;
-    input.value = "";
-    const log = document.getElementById("chatLog");
-    log.insertAdjacentHTML("beforeend", `<div class="chat-msg user">${esc(goal)}</div><div class="chat-msg bot" id="agentPending">规划中…</div>`);
-    try {
-      const t = await api("POST", "/agent/tasks", { goal });
-      const pending = document.getElementById("agentPending");
-      if (pending) pending.remove();
-      if (!t.policy.allowed) {
-        log.insertAdjacentHTML("beforeend", `<div class="chat-msg bot"><strong>策略拦截:</strong><br/>${t.policy.violations.map(esc).join("<br/>")}</div>`);
-      } else {
-        log.insertAdjacentHTML("beforeend", `
-          <div class="chat-plan">计划:${t.plan.map((s) => `${s.step}. ${esc(toolLabel(s.tool))} — ${esc(s.why)}`).join("<br/>")}
-          ${t.policy.approval_needed_tools.length ? `<br/>⚠ 需要审批: ${t.policy.approval_needed_tools.join(", ")}` : ""}
-          </div>
-          <div class="chat-msg bot" id="agentRunStatus">执行中…</div>`);
-        // 轮询任务状态(worker 异步执行)
-        pollAgent(t.id);
-      }
-      renderPage("agent");
-    } catch (e) {
-      const pending = document.getElementById("agentPending");
-      if (pending) pending.textContent = "出错: " + e.message;
-    }
-  };
-  document.getElementById("agentSend").onclick = send;
-  document.getElementById("agentInput").addEventListener("keydown", (e) => { if (e.key === "Enter") send(); });
-  document.querySelectorAll("#pageBody .suggestion").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const input = document.getElementById("agentInput");
-      if (input) { input.value = btn.dataset.prompt; send(); }
-    });
-  });
-}
-window.agentQuick = function (text) {
-  renderPage("agent").then(() => {
-    document.getElementById("agentInput").value = text;
-    document.getElementById("agentSend").click();
-  });
-};
-async function pollAgent(taskId, tries = 0) {
-  const t = await api("GET", `/agent/tasks/${taskId}`).catch(() => null);
-  const el = document.getElementById("agentRunStatus");
-  if (!t) return;
-  if (t.status === "succeeded") {
-    if (el) el.innerHTML = `<strong>完成。</strong><br/>${t.events.map((e) => `<div class="step-line ${e.event_type.includes("failed") ? "step-err" : "step-ok"}">✓ ${esc(e.step_name || "")}: ${esc(e.result_summary || "")}</div>`).join("")}<div class="note">做了什么、用了什么数据、没做什么都会记录;下一步需要确认的事项见审批中心。</div>`;
-    refreshNotifications();
-    return;
-  }
-  if (t.status === "failed") { if (el) el.textContent = "任务失败,详见任务事件。"; return; }
-  if (tries < 20) setTimeout(() => pollAgent(taskId, tries + 1), 1500);
-}
-window.decide = async function (id, approved) {
-  try {
-    await api("POST", `/approvals/${id}/decision`, { approved, reason: approved ? "用户在审批中心同意" : "用户拒绝" });
-    toast(approved ? "已同意" : "已拒绝");
-    renderPage("agent");
-  } catch (e) { toast(e.message); }
-};
-window.agentDetail = async function (id) {
-  const t = await api("GET", `/agent/tasks/${id}`).catch(() => null);
-  if (!t) return;
-  openModal(`
-    <div class="modal-head"><h3>Agent 任务详情</h3><button class="modal-close" onclick="closeModal()">×</button></div>
-    <div class="note" style="margin-bottom:10px"><strong>目标:</strong> ${esc(t.goal_text || t.goal || "")}</div>
-    <div class="note" style="margin-bottom:10px"><strong>计划与策略:</strong> ${t.policy.allowed ? "通过" : "拦截(" + t.policy.violations.join("; ") + ")"}</div>
-    <div class="card panel" style="margin-bottom:10px">${t.events.map((e) => `
-      <div class="step-line ${e.event_type.includes("failed") ? "step-err" : "step-ok"}">
-        <span>${e.event_type.includes("failed") ? "✕" : "✓"}</span>
-        <div><strong>${esc(e.step_name || e.event_type)}</strong><div class="note">${esc(e.result_summary || "")}</div><div class="note">${fmtTime(e.created_at)}</div></div>
-      </div>`).join("") || '<p class="note">尚无执行事件</p>'}</div>
-    <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">关闭</button></div>
-  `);
-};
-
 // ---------- 简历中心(原型结构) ----------
 async function renderResumes() {
   const body = document.getElementById("pageBody");
   const resumes = await api("GET", "/resumes").catch(() => []);
+  // 直接展示最近一份「可用」简历(用户要的是个人主页式卡片,不是点开才看得到)
+  const primary = resumes.find((r) => r.parse_status === "parsed" || r.parse_status === "needs_review") || resumes[0];
   body.innerHTML = `
+    ${primary ? `<section class="card panel resume-card" style="margin-bottom:var(--s4)">
+      <div class="panel-head"><h3>我的简历</h3><span class="tag gray">${esc(primary.name)}</span></div>
+      ${resumeCardHtml(primary.fields || {})}
+      <div class="resume-foot">
+        ${primary.confidence_summary != null ? `解析平均置信度 ${Math.round(primary.confidence_summary * 100)}%` : "解析置信度未计算"}
+        ${(primary.needs_review_keys || []).length ? ` · ${(primary.needs_review_keys || []).length} 项待确认` : ""}
+        · 手机号/邮箱默认遮蔽
+        ${primary.parse_status === "needs_review" ? '<span class="tag yellow">部分字段待确认</span>' : ""}
+        <button class="btn btn-quiet btn-sm" style="margin-left:auto" onclick="resumeDetail('${primary.version_id}')">逐字段核对 ↗</button>
+      </div>
+    </section>` : ""}
     <div class="two-col">
       <section class="card panel">
         <div class="panel-head"><h3>上传简历</h3><span class="tag teal">PDF · DOCX · TXT</span></div>
@@ -979,10 +907,13 @@ async function renderResumes() {
             <div class="job-main">
               <div class="job-title-line"><strong>${esc(r.name)}</strong>
                 ${r.parse_status === "parsed" ? '<span class="tag green">已解析</span>' : r.parse_status === "needs_review" ? `<span class="tag yellow">待确认 ${(r.needs_review_keys || []).length} 项</span>` : r.parse_status === "failed" ? '<span class="tag red">解析失败</span>' : '<span class="tag gray">排队中</span>'}</div>
-              <div class="company-line">${r.confidence_summary != null ? `平均置信度 ${(r.confidence_summary * 100).toFixed(0)}% · ` : ""}字段: ${Object.keys(r.fields || {}).map(esc).join(", ") || "—"}</div>
+              <div class="company-line">${r.confidence_summary != null ? `平均置信度 ${(r.confidence_summary * 100).toFixed(0)}% · ` : ""}${esc([
+                  ((r.fields || {}).target_role || {}).value,
+                  ((r.fields || {}).expected_city || {}).value,
+                ].filter(Boolean).join(" · ") || "意向/城市未识别")} · 经历 ${Array.isArray(((r.fields || {}).experience || {}).value) ? (((r.fields || {}).experience || {}).value || []).length : 0} 段</div>
             </div>
             <div class="row-actions">
-              <button class="btn btn-secondary btn-sm" onclick="resumeDetail('${r.version_id}')">查看/确认</button>
+              <button class="btn btn-secondary btn-sm" data-resume-view onclick="resumeDetail('${r.version_id}')">核对字段</button>
               <button class="btn btn-quiet btn-sm" onclick="deleteResume('${r.id}', '${esc(r.name)}')">删除</button>
             </div>
           </div>`).join("") : '<div class="empty-state">暂无简历。上传后 AI 解析字段并标注置信度。</div>'}
@@ -1005,27 +936,112 @@ async function renderResumes() {
 const RESUME_FIELD_LABELS = {
   name: "姓名", phone: "手机号", email: "邮箱", education: "学历",
   skills: "技能", certificates: "证书", experience: "经历",
+  target_role: "求职意向",
   expected_city: "期望城市", expected_salary: "期望薪资",
 };
+
+// ---------- 个人主页式简历卡片 ----------
+// 用户 2026-12-14:"我需要的是类似于一个个人主页的 html 渲染后直接展示个人信息的简历卡片"。
+// 之前是"字段表格",读起来像数据库视图,不像一份简历。这里按简历本身的信息层级排:
+// 姓名/意向 → 城市·学历·薪资 → 技能标签 → 时间线经历 → 证书 → 页脚(置信度与待确认)。
+const RESUME_KIND_LABEL = {
+  work: "工作经历", internship: "实习经历", project: "项目经历",
+  campus: "校园经历", education: "教育经历",
+};
+
+function resumeCardHtml(fields) {
+  const val = (k) => (fields[k] || {}).value;
+  const arr = (k) => {
+    const x = val(k);
+    if (Array.isArray(x)) return x.filter(Boolean);
+    return x ? [x] : [];
+  };
+  const name = String(val("name") || "").trim() || "未识别姓名";
+  const role = String(val("target_role") || "").trim();
+  const city = String(val("expected_city") || "").trim();
+  const edu = String(val("education") || "").trim();
+  const salary = String(val("expected_salary") || "").trim();
+  const skills = arr("skills").filter((s) => typeof s === "string");
+  const certs = arr("certificates").filter((s) => typeof s === "string");
+  const exp = arr("experience");
+
+  const metas = [city, edu, salary ? `期望 ${salary}` : ""].filter(Boolean);
+  const initials = name.slice(0, 1);
+
+  // 按 kind 分组,顺序固定;未知 kind 归到工作经历
+  const order = ["work", "internship", "project", "campus", "education"];
+  const groups = {};
+  for (const e of exp) {
+    const kind = (e && typeof e === "object" && e.kind) || "work";
+    (groups[order.includes(kind) ? kind : "work"] = groups[order.includes(kind) ? kind : "work"] || []).push(e);
+  }
+
+  const entryHtml = (e) => {
+    const head = (e && typeof e === "object") ? e : { details: [String(e)] };
+    const title = [head.org, head.role].filter(Boolean).join(" · ");
+    const details = Array.isArray(head.details) ? head.details.filter(Boolean).slice(0, 6) : [];
+    return `<div class="resume-entry">
+        ${title || head.period ? `<div class="resume-entry-head">
+          ${title ? `<b>${esc(title)}</b>` : ""}
+          ${head.role && head.org ? `<em>${esc(head.role)}</em>` : ""}
+          ${head.period ? `<span>${esc(head.period)}</span>` : ""}
+        </div>` : ""}
+        ${details.length ? `<ul>${details.map((d) => `<li>${esc(d)}</li>`).join("")}</ul>` : ""}
+      </div>`;
+  };
+
+  return `
+    <div class="resume-hero">
+      <div class="resume-avatar" aria-hidden="true">${esc(initials)}</div>
+      <div class="resume-hero-main">
+        <h2>${esc(name)}</h2>
+        ${role ? `<div class="role">${esc(role)}</div>` : ""}
+        <div class="metas">${metas.map((m) => `<span class="tag gray">${esc(m)}</span>`).join("")}</div>
+      </div>
+    </div>
+    ${skills.length ? `<div class="resume-section"><h3>技能</h3>
+      <div class="resume-skill-grid">${skills.slice(0, 30).map((s) => `<span class="tag">${esc(s)}</span>`).join("")}</div></div>` : ""}
+    ${order.filter((k) => groups[k] && groups[k].length).map((k) => `
+      <div class="resume-section"><h3>${RESUME_KIND_LABEL[k]}</h3>
+        <div class="resume-timeline">${groups[k].slice(0, 8).map(entryHtml).join("")}</div>
+      </div>`).join("")}
+    ${certs.length ? `<div class="resume-section"><h3>证书</h3>
+      <div class="resume-skill-grid">${certs.map((c) => `<span class="tag gray">${esc(c)}</span>`).join("")}</div></div>` : ""}
+  `;
+}
+
 window.resumeDetail = async function (versionId) {
   const resumes = await api("GET", "/resumes").catch(() => []);
   const r = resumes.find((x) => x.version_id === versionId);
   if (!r) { toast("未找到"); return; }
   const fields = r.fields || {};
+  const review = r.needs_review_keys || [];
   openModal(`
-    <div class="modal-head"><h3>${esc(r.name)} · 字段确认</h3><button class="modal-close" onclick="closeModal()">×</button></div>
-    <p class="note">低置信度或缺失字段需要人工确认;确认后画像与匹配结果会更新。OCR/扫描内容不可当作确定事实。</p>
-    ${Object.entries(fields).map(([k, v]) => `
-      <div class="list-row">
-        <div style="min-width:0">
-          <strong>${esc(RESUME_FIELD_LABELS[k] || k)}</strong>
-          <div class="note" style="white-space:pre-line">${esc(fieldValueText(v.value))}
-            ${v.masked ? '<span class="tag gray">已遮蔽</span>' : ""} · 置信度 ${((v.confidence ?? 0) * 100).toFixed(0)}%
-            ${v.review_status === "needs_review" ? '<span class="tag tag-amber">待确认</span>' : '<span class="tag tag-teal">已确认</span>'}</div>
-          <div class="note">证据: ${esc(v.evidence_ref || "")}</div>
-        </div>
-        <button class="btn btn-secondary btn-sm" onclick="editField('${r.id}','${versionId}','${esc(k)}')">修正</button>
-      </div>`).join("")}
+    <div class="modal-head"><h3>简历</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+    <div class="resume-card">
+      ${resumeCardHtml(fields)}
+      <div class="resume-foot">
+        ${r.confidence_summary != null ? `解析平均置信度 ${Math.round(r.confidence_summary * 100)}%` : "解析置信度未计算"}
+        ${review.length ? ` · ${review.length} 项待确认` : ""}
+        · 手机号/邮箱默认遮蔽
+        ${r.parse_status === "needs_review" ? '<span class="tag yellow">部分字段待确认</span>' : ""}
+      </div>
+    </div>
+    <details class="resume-raw">
+      <summary>逐字段核对与修正(${Object.keys(fields).length} 个字段)</summary>
+      <p class="note" style="margin-top:8px">这里是解析原始结果。修正后会立即用于匹配;确认前的字段仍按"待确认"处理。</p>
+      ${Object.entries(fields).map(([k, v]) => `
+        <div class="list-row">
+          <div style="min-width:0">
+            <strong>${esc(RESUME_FIELD_LABELS[k] || k)}</strong>
+            <div class="note" style="white-space:pre-line">${esc(fieldValueText(v.value))}
+              ${v.masked ? '<span class="tag gray">已遮蔽</span>' : ""} · 置信度 ${((v.confidence ?? 0) * 100).toFixed(0)}%
+              ${v.review_status === "needs_review" ? '<span class="tag tag-amber">待确认</span>' : '<span class="tag tag-teal">已确认</span>'}</div>
+            <div class="note">证据: ${esc(v.evidence_ref || "")}</div>
+          </div>
+          <button class="btn btn-secondary btn-sm" onclick="editField('${r.id}','${versionId}','${esc(k)}')">修正</button>
+        </div>`).join("")}
+    </details>
     <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">关闭</button></div>
   `);
 };
@@ -2204,6 +2220,7 @@ async function renderCareer() {
   body.innerHTML = `
     <div class="page-actions" style="margin-bottom:14px">
       <button class="btn btn-primary btn-sm" id="csImportSkills">从简历导入技能</button>
+      <button class="btn btn-quiet btn-sm" onclick="openProfileModal()">看简历档案</button>
       <button class="btn btn-secondary btn-sm" id="csAdd">＋ 添加单个技能</button>
       <button class="btn btn-secondary btn-sm" id="csEvidence">+ 添加证据</button>
       <button class="btn btn-primary btn-sm" id="csGap">▶ 对目标岗位做差距分析</button>

@@ -40,6 +40,12 @@ RISK_RULES = [
 ]
 
 
+def _period_label(period: str | None) -> str:
+    """把计薪周期翻成人话;None 显示"未注明",不再直接打印 None。"""
+    return {"month": "月", "day": "日", "year": "年", "hour": "小时",
+            "piece": "计件", "project": "项目", "negotiable": "面议"}.get(period or "", "未注明")
+
+
 def _skill_overlap(profile_skills: list[str], job_text: str) -> tuple[float, list[dict]]:
     """技能匹配维度:返回 0-1 分与证据。"""
     text_lower = job_text.lower()
@@ -65,7 +71,8 @@ def _salary_dim(profile_prefs: dict, job_salary: dict) -> tuple[float, list[str]
     if not p_min or not j_min:
         return 0.5, ["薪资信息不完整,按中性分处理"]
     if j_period != p_period:
-        return 0.4, [f"岗位计薪周期({j_period})与期望({p_period})不同,未做换算比较"]
+        # 解释文案要能给人看:此前直接格式化 None,界面上出现"期望(None)"
+        return 0.4, [f"岗位计薪周期({_period_label(j_period)})与期望({_period_label(p_period)})不同,未做换算比较"]
     if j_min >= p_min:
         return 1.0, []
     if j_min >= p_min * 0.85:

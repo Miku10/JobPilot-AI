@@ -1,46 +1,109 @@
 // MAIN world 注入:旁听页面**自己发出**的请求响应。
 // 只观察、不构造请求、不改请求头、不读 Cookie;命中岗位接口白名单才把 JSON 回传。
+//
+// 2026-12-14 修复「拦截器共送来 0 个响应」:
+// 旧实现的正则要求 URL 里出现 `zhipin.com`,而站点实际是用**相对路径**
+// (形如 /wapi/zpgeek/search/joblist.json?...)调接口的,于是每一条都判定不命中。
+// 现在先把 URL 解析成绝对地址,并把匹配改为"只看路径特征",不再依赖域名出现。
 (function () {
   if (window.__jpHooked) return;
   window.__jpHooked = true;
 
-  // 与后端 collector.PLATFORMS 的 patterns 保持一致
+  const ORIGIN = location.origin;
+
+  const abs = (u) => {
+    try {
+      return new URL(String(u == null ? "" : u), location.href).href;
+    } catch (e) {
+      return String(u || "");
+    }
+  };
+
+  // 岗位列表/详情接口的路径特征(与后端 collector.PLATFORMS 对齐,但按路径匹配)
   const PATTERNS = [
-    /zhipin\.com\/wapi\/zpgeek\/(search|job)\/?(joblist|list)/i,
-    /zhaopin\.com\/c\/i\/sou/i,
-    /zhaopin\.com\/api\/(job|search)/i,
-    /yupao.*?\/api\/.*?(job|work)/i,
+    /\/wapi\/zpgeek\/[^?#]*(joblist|search|jobcard|job)/i,
+    /\/wapi\/zpgeek\/joblist/i,
+    /\/c\/i\/sou/i,
+    /\/api\/[^?#]*(job|search|position|work)/i,
   ];
 
-  const post = (url, json) => {
+  const isHit = (url) => {
     try {
-      window.postMessage({ __jp_api: 1, url, json }, location.origin);
-    } catch (e) { /* 序列化失败忽略 */ }
+      return PATTERNS.some((re) => re.test(url));
+    } catch (e) {
+      return false;
+    }
   };
 
-  const handle = (url, text) => {
-    if (!url || !PATTERNS.some((re) => re.test(url))) return;
-    if (!text || text.length > 4_000_000) return;
+  const post = (payload) => {
     try {
-      const obj = JSON.parse(text);
-      // 只回传结构化数据;体积控制由接收侧再做一次裁剪
-      post(url, obj);
-    } catch (e) { /* 非 JSON 忽略 */ }
+      window.postMessage(Object.assign({ __jp_api: 1 }, payload), ORIGIN);
+    } catch (e) { /* 响应过大或不可序列化时忽略该条 */ }
   };
 
+  // 心跳:证明"钩子确实装上了"。没有它就无法区分
+  // 「没注入」与「注入了但页面没发匹配的请求」,上一轮正是卡在这一点上。
+  // 放量三次:立即、300ms 后、以及首次捕获到任何响应时。
+  // 原因是 MAIN 与 ISOLATED 世界是并发注入的,relay 可能晚于钩子就位而漏掉首条。
+  const beat = () => post({ kind: "hook", href: location.href,
+                             frameTop: window === window.top });
+  beat();
+  try { setTimeout(beat, 300); setTimeout(beat, 1500); } catch (e) { /* ignore */ }
+
+  let seenCount = 0;
+  let hitCount = 0;
+  const DIAG_LIMIT = 40;   // 非命中响应只回传前 40 条,避免刷爆消息通道
+
+  const handle = (rawUrl, text) => {
+    const url = abs(rawUrl);
+    if (!url) return;
+    if (!seenCount) beat();   // 第一次真的抓到响应,补一次心跳
+    seenCount += 1;
+    const hit = isHit(url);
+
+    if (!text || text.length > 4_000_000) {
+      if (hit || seenCount <= DIAG_LIMIT) post({ kind: "resp", url: url.slice(0, 500), hit: false });
+      return;
+    }
+
+    let obj = null;
+    try {
+      obj = JSON.parse(text);
+    } catch (e) {
+      obj = null;
+    }
+    if (!obj) {
+      if (hit || seenCount <= DIAG_LIMIT) post({ kind: "resp", url: url.slice(0, 500), hit: false });
+      return;
+    }
+
+    if (hit) hitCount += 1;
+    if (!hit && seenCount > DIAG_LIMIT) return;
+    post({ kind: "resp", url: url.slice(0, 500), hit, json: hit ? obj : undefined,
+           seen: seenCount, hits: hitCount });
+  };
+
+  // --- fetch ---
   const _fetch = window.fetch;
   if (typeof _fetch === "function") {
     window.fetch = function (input, init) {
       const url = typeof input === "string" ? input : (input && input.url) || "";
-      return _fetch.apply(this, arguments).then((res) => {
-        try {
-          res.clone().text().then((t) => handle(url, t)).catch(() => {});
-        } catch (e) { /* ignore */ }
-        return res;
-      });
+      const p = _fetch.apply(this, arguments);
+      try {
+        p.then((res) => {
+          try {
+            // 只读白名单接口(以及早期少量诊断样本)的 body
+            if (isHit(abs(url)) || seenCount <= DIAG_LIMIT) {
+              res.clone().text().then((t) => handle(url, t)).catch(() => {});
+            }
+          } catch (e) { /* ignore */ }
+        }).catch(() => {});
+      } catch (e) { /* ignore */ }
+      return p;
     };
   }
 
+  // --- XMLHttpRequest ---
   const _open = XMLHttpRequest.prototype.open;
   const _send = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function (method, url) {
@@ -50,9 +113,11 @@
   XMLHttpRequest.prototype.send = function () {
     this.addEventListener("load", () => {
       try {
-        if (this.responseType === "" || this.responseType === "text") {
-          handle(this.__jpUrl, this.responseText);
-        }
+        let text = null;
+        if (this.responseType === "" || this.responseType === "text") text = this.responseText;
+        else if (this.responseType === "json") text = JSON.stringify(this.response);
+        if (text == null) return;
+        handle(this.__jpUrl || this.responseURL || "", text);
       } catch (e) { /* ignore */ }
     });
     return _send.apply(this, arguments);

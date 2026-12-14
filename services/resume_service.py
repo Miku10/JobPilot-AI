@@ -101,6 +101,29 @@ _NOT_NAME = re.compile(
     r"意向|求职|证书|荣誉|其他|概述)|^[\u4e00-\u9fa5]{2,6}[:：]$")
 
 
+# 这些是"非经历"的小节标题:出现时只结束当前条目,不产生经历。
+# 此前完全没有这个概念,于是「技能」标题和它后面的技能列表被当成
+# 上一段工作的正文详情 —— 简历卡片上会出现"某公司 · 技能 · Python、FastAPI"这种错位。
+_OTHER_SECTIONS = {
+    "技能", "专业技能", "技能特长", "核心优势", "个人优势", "个人总结", "自我评价",
+    "证书", "证书资格", "资质证书", "荣誉奖项", "获奖情况", "所获荣誉",
+    "其他", "其他信息", "基本信息", "个人信息", "联系方式", "兴趣爱好",
+    "语言能力", "求职意向", "期望职位", "期望工作",
+}
+
+# 个人信息行(标签: 值):同样只结束当前条目。
+# 实测「期望城市: 深圳」「期望薪资: 22K-32K」会被当成上一段经历的第 2、3 条详情。
+_META_LINE_RE = re.compile(
+    r"^(姓名|性别|年龄|出生|生日|电话|手机|手机号|邮箱|邮箱地址|微信|"
+    r"学历|教育|学位|毕业院校|毕业时间|专业|"
+    r"期望城市|期望薪资|期望职位|期望行业|期望工作|求职意向|求职状态|"
+    r"现居|现居住地|所在城市|籍贯|到岗时间|工作年限|工作地点)\s*[:：]")
+
+# 单行式经历:"工作经历: 在X负责Y" —— 真实简历里很常见,此前一条都不产
+_LABELED_EXP_RE = re.compile(
+    r"^((?:工作|项目|实习|校园|教育|学习)经[历验]|(?:工作|项目)经验)\s*[:：]\s*(.+)$")
+
+
 def _split_exp_entries(lines):
     """把简历正文切成结构化经历条目。
 
@@ -113,10 +136,35 @@ def _split_exp_entries(lines):
         s = line.strip()
         if not s:
             continue
+        if s in _OTHER_SECTIONS or _META_LINE_RE.match(s):
+            cur = None     # 结束当前条目,后面的内容不属于它
+            continue
         head = _SECTION_RE.match(s)
         if head:
             kind = _SECTION_KINDS[head.group(1)]
             cur = None
+            continue
+        lm = _LABELED_EXP_RE.match(s)
+        if lm:
+            label, body = lm.group(1), lm.group(2).strip()
+            cur = {"kind": _SECTION_KINDS.get(label, "work"), "period": "", "org": "",
+                   "role": "", "details": []}
+            detail = body
+            pm2 = _PERIOD_RE.search(body)
+            if pm2:
+                cur["period"] = pm2.group(1).strip()
+                detail = (body[:pm2.start()] + " " + body[pm2.end():]).strip(" -–—|·	,，")
+            om = _ORG_RE.search(detail)
+            if om:
+                cur["org"] = om.group(1).strip()
+                detail = (detail[:om.start()] + " " + detail[om.end():]).strip(" -–—|·	,，")
+                tail = detail
+                if tail and _ROLE_RE.search(tail) and len(tail) <= 40:
+                    cur["role"] = tail[:40]
+                    detail = ""
+            if detail:
+                cur["details"].append(detail[:200])
+            entries.append(cur)
             continue
         pm = _PERIOD_RE.search(s)
         if pm:
@@ -231,7 +279,10 @@ def parse_resume_text(text: str) -> dict:
                 break
 
     # 意向岗位:简历里通常直接写明,应优先于"城市+技能拼接"作为画像名称
-    m = re.search(r"(?:意向岗位|目标岗位|求职岗位|应聘岗位)\s*[:：]?\s*([^\n|]{2,40})", city_line)
+    # 兼容 "求职意向：AI Agent 开发 / FDE" 这种写法(此前只认"意向岗位",于是
+    # 整份简历都提不出意向,画像名退化成了"长沙市 Agent")
+    m = re.search(r"(?:意向岗位|目标岗位|求职岗位|应聘岗位|求职意向|意向方向|求职方向|期望岗位)"
+                  r"\s*[:：]?\s*([^\n|]{2,40})", city_line)
     if m:
         role = re.sub(r"[（(][^）)]*[)）]", "", m.group(1)).strip(" -–—/、,，")
         if role and not re.search(r"^\d", role):

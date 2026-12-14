@@ -183,6 +183,17 @@ def handle_job_match(payload: dict) -> tuple[bool, str, str | None]:
     return True, f"匹配完成: {len(results)} 个岗位, {matched} 个符合硬条件", None
 
 
+@handler("auto_analyze")
+def handle_auto_analyze(payload: dict) -> tuple[bool, str, str | None]:
+    """采集/导入后的完整分析链(画像→匹配→差距→市场→解读)。
+
+    用户 2026-12-14 的明确要求:分析全部在后台自动进行,不再有「AI Agent」页。
+    """
+    from ..services import analysis_service
+
+    return analysis_service.run(payload)
+
+
 @handler("monitor_run")
 def handle_monitor_run(payload: dict) -> tuple[bool, str, str | None]:
     """监测任务执行:只有授权允许的来源可自动访问(PRD 5.8)。

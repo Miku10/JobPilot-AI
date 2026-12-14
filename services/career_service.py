@@ -20,18 +20,98 @@ def seed_skill_taxonomy() -> None:
     conn = database.get_conn()
     now = database.utcnow()
     taxonomy = [
-        # 白领技术
+        # ---- 白领:编程语言 ----
         ("Python", "tech", "white_collar", ["py"]),
-        ("SQL", "tech", "white_collar", ["数据库", "mysql", "sqlite"]),
-        ("Agent", "tech", "white_collar", ["智能体", "agent开发"]),
-        ("大模型", "tech", "white_collar", ["llm", "大语言模型"]),
-        ("产品设计", "business", "white_collar", ["产品规划", "需求分析"]),
-        ("数据分析", "business", "white_collar", ["数据分析", "bi", "报表"]),
-        ("项目管理", "business", "white_collar", ["pm", "项目交付"]),
-        ("React", "tech", "white_collar", ["前端框架"]),
+        ("Java", "tech", "white_collar", ["java8", "jdk"]),
+        ("Go", "tech", "white_collar", ["golang"]),
+        ("C++", "tech", "white_collar", ["cpp", "c加加"]),
+        ("C#", "tech", "white_collar", ["csharp", ".net"]),
+        ("Rust", "tech", "white_collar", []),
+        ("PHP", "tech", "white_collar", []),
+        ("Kotlin", "tech", "white_collar", []),
+        ("Swift", "tech", "white_collar", []),
+        ("Scala", "tech", "white_collar", []),
+        ("JavaScript", "tech", "white_collar", ["js", "es6"]),
         ("TypeScript", "tech", "white_collar", ["ts"]),
+        ("Shell", "tech", "white_collar", ["bash", "shell脚本"]),
+        # ---- 白领:后端与框架 ----
+        ("FastAPI", "tech", "white_collar", ["fast api"]),
+        ("Flask", "tech", "white_collar", []),
+        ("Django", "tech", "white_collar", []),
+        ("Spring Boot", "tech", "white_collar", ["springboot", "spring"]),
+        ("Node.js", "tech", "white_collar", ["nodejs", "node"]),
+        ("RESTful API", "tech", "white_collar", ["rest api", "接口设计", "api设计"]),
+        ("GraphQL", "tech", "white_collar", []),
+        ("gRPC", "tech", "white_collar", []),
+        ("WebSocket", "tech", "white_collar", ["websocket长连接"]),
+        ("微服务", "tech", "white_collar", ["microservice", "微服务架构"]),
+        ("分布式系统", "tech", "white_collar", ["distributed", "分布式"]),
+        ("高并发", "tech", "white_collar", ["并发编程", "高并发架构"]),
+        ("消息队列", "tech", "white_collar", ["mq", "kafka", "rabbitmq", "rocketmq"]),
+        ("单元测试", "tech", "white_collar", ["pytest", "unittest", "自动化测试"]),
+        ("代码评审", "tech", "white_collar", ["code review", "代码审查"]),
+        # ---- 白领:前端 ----
+        ("React", "tech", "white_collar", ["前端框架", "reactjs"]),
+        ("Vue", "tech", "white_collar", ["vuejs", "vue3"]),
+        ("HTML", "tech", "white_collar", ["html5"]),
+        ("CSS", "tech", "white_collar", ["css3", "样式"]),
+        ("小程序", "tech", "white_collar", ["微信小程序"]),
+        # ---- 白领:数据与存储 ----
+        ("SQL", "tech", "white_collar", ["数据库", "sqlite"]),
+        ("MySQL", "tech", "white_collar", ["mysql8"]),
+        ("PostgreSQL", "tech", "white_collar", ["pg", "postgres", "pgsql"]),
+        ("MongoDB", "tech", "white_collar", ["mongo"]),
+        ("Redis", "tech", "white_collar", ["缓存"]),
+        ("Elasticsearch", "tech", "white_collar", ["es", "elastic search"]),
+        ("ClickHouse", "tech", "white_collar", []),
+        ("Hive", "tech", "white_collar", []),
+        ("Spark", "tech", "white_collar", ["spark sql"]),
+        ("Flink", "tech", "white_collar", []),
+        ("Hadoop", "tech", "white_collar", []),
+        ("Airflow", "tech", "white_collar", ["调度平台"]),
+        ("Pandas", "tech", "white_collar", ["pandas库"]),
+        ("NumPy", "tech", "white_collar", ["numpy库"]),
+        # ---- 白领:运维与云 ----
+        ("Docker", "tech", "white_collar", ["容器", "容器化"]),
+        ("Kubernetes", "tech", "white_collar", ["k8s", "容器编排"]),
+        ("Linux", "tech", "white_collar", ["unix", "centos", "ubuntu"]),
+        ("Nginx", "tech", "white_collar", []),
+        ("Git", "tech", "white_collar", ["版本控制", "gitlab", "github"]),
+        ("CI/CD", "tech", "white_collar", ["cicd", "持续集成", "持续交付"]),
+        ("Jenkins", "tech", "white_collar", []),
+        ("Terraform", "tech", "white_collar", []),
+        ("监控告警", "tech", "white_collar", ["prometheus", "grafana", "监控"]),
+        ("云服务", "tech", "white_collar", ["aws", "阿里云", "腾讯云", "azure", "云计算"]),
+        # ---- 白领:AI ----
+        ("Agent", "tech", "white_collar", ["智能体", "agent开发", "ai agent"]),
+        ("大模型", "tech", "white_collar", ["llm", "大语言模型", "large language model"]),
+        ("RAG", "tech", "white_collar", ["检索增强", "检索增强生成"]),
+        ("LangChain", "tech", "white_collar", ["langchain框架"]),
+        ("提示词工程", "tech", "white_collar", ["prompt", "prompt engineering", "提示词"]),
+        ("工具调用", "tech", "white_collar", ["function calling", "tool calling", "mcp"]),
+        ("向量数据库", "tech", "white_collar", ["faiss", "milvus", "pinecone", "chroma", "向量检索"]),
+        ("模型微调", "tech", "white_collar", ["fine-tune", "finetune", "lora", "微调"]),
+        ("PyTorch", "tech", "white_collar", ["torch"]),
+        ("TensorFlow", "tech", "white_collar", ["tf"]),
         ("机器学习", "tech", "white_collar", ["ml", "深度学习"]),
-        # 蓝领
+        ("自然语言处理", "tech", "white_collar", ["nlp"]),
+        ("计算机视觉", "tech", "white_collar", ["cv", "图像识别"]),
+        ("推荐系统", "tech", "white_collar", ["推荐算法"]),
+        ("数据分析", "business", "white_collar", ["bi", "报表", "数据洞察"]),
+        ("数据可视化", "business", "white_collar", ["tableau", "看板", "dashboard"]),
+        ("A/B 测试", "business", "white_collar", ["abtest", "ab测试", "实验设计"]),
+        # ---- 白领:产品与协作 ----
+        ("产品设计", "business", "white_collar", ["产品规划", "需求分析"]),
+        ("用户研究", "business", "white_collar", ["用户访谈", "可用性测试"]),
+        ("项目管理", "business", "white_collar", ["pm", "项目交付", "敏捷", "scrum"]),
+        ("跨团队协作", "business", "white_collar", ["沟通协作", "沟通能力", "协作能力"]),
+        ("团队管理", "business", "white_collar", ["带团队", "人员管理"]),
+        ("技术文档", "business", "white_collar", ["文档写作", "方案撰写"]),
+        ("Figma", "design", "white_collar", []),
+        ("UI设计", "design", "white_collar", ["界面设计", "视觉设计"]),
+        ("交互设计", "design", "white_collar", ["ux", "用户体验设计"]),
+        ("英语", "language", "white_collar", ["english", "cet4", "cet6", "英语六级", "英语四级"]),
+        # ---- 蓝领 ----
         ("电工", "trade", "blue_collar", ["电气维修", "电路安装"]),
         ("低压电工证", "certificate", "blue_collar", ["低压证"]),
         ("焊工", "trade", "blue_collar", ["电焊", "气焊"]),
@@ -40,6 +120,11 @@ def seed_skill_taxonomy() -> None:
         ("叉车证", "certificate", "blue_collar", ["叉车操作证"]),
         ("安全作业", "safety", "blue_collar", ["安全生产", "高空作业"]),
         ("设备维修", "trade", "blue_collar", ["机修", "维护保养"]),
+        ("数控操作", "trade", "blue_collar", ["cnc", "数控机床"]),
+        ("驾驶", "trade", "blue_collar", ["c1驾照", "司机"]),
+        ("仓储管理", "trade", "blue_collar", ["仓库管理", "理货"]),
+        ("厨师", "trade", "blue_collar", ["烹饪", "中式烹调"]),
+        ("护理", "trade", "blue_collar", ["护工", "养老护理"]),
     ]
     for name, cat, scope, aliases in taxonomy:
         dup = conn.execute(
@@ -222,11 +307,21 @@ def gap_analysis(user_id: str, payload: dict) -> dict:
     ready = len(hit)
     total = max(1, len(job_skill_ids))
     readiness = round(ready / total * 100)
+    # 只有"有证据"的技能算命中。用户简历里写了但还没材料证明的(自述/待核验/在学)
+    # 单独计数:否则界面上会出现"准备度 0%,待补 Python"——而 Python 明明就写在简历里,
+    # 用户会认为系统没读简历。两个数都给,才既诚实又说得通。
+    declared = [m for m in missing if m.get("my_status")]
     result = {
         "target_job": {"id": job["id"], "title": job["title"], "company": job["company_name"],
                        "career_track": job["career_track"]},
         "readiness_score": readiness,
-        "readiness_note": f"命中 {ready}/{total} 项岗位技能要求;分数基于本地技能档案与岗位原文匹配,不代表录用概率",
+        "declared_covered": len(declared),
+        "requirement_total": len(job_skill_ids),
+        "readiness_note": (
+            f"岗位要求共 {len(job_skill_ids)} 项技能;有材料证明 {ready} 项,"
+            f"你在简历里已声明但缺证据 {len(declared)} 项。"
+            "分数基于本地技能档案与岗位原文匹配,不代表录用概率"
+        ),
         "matched": hit,
         "gaps": missing,
         "transferable": transferable,
