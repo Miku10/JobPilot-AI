@@ -1035,7 +1035,13 @@ window.resumeDetail = async function (versionId) {
 function fieldValueText(value) {
   if (value == null) return "";
   if (!Array.isArray(value)) {
-    return typeof value === "object" ? JSON.stringify(value) : String(value);
+    if (typeof value === "object") return JSON.stringify(value);
+    // 纯文本兜底：此前 [object Object] 的 bug 让结构化经历被当成字符串存回库，
+    // 多段经历粘成一整行（实测出现 "2025.05 - 至今中国铁塔视联平台…"）。
+    // 这里按时间段起点断行，至少让页面可读；要恢复结构需重新解析简历。
+    return String(value)
+      .replace(/\s*(?=(?:19|20)\d{2}\s*[.\/-]\s*\d{1,2}\s*月?\s*[-–—~至到]+\s*(?:至今|今|(?:19|20)\d{2}))/g, "\n")
+      .replace(/\n{2,}/g, "\n").trim();
   }
   return value.map((x) => {
     if (x && typeof x === "object") {
