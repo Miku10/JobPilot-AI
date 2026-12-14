@@ -1995,3 +1995,12 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) {
   .pipeline-step { grid-template-columns: 26px 1fr; }
   .pipeline-step .btn { grid-column: 2; justify-self: start; }
 }
+
+/* 草稿渲染成简历,而不是把 markdown 原文塞进滚动框 */
+.draft-head { margin-bottom: var(--s3); }
+.draft-head h2 {
+  margin: 0; font-size: 18px; letter-spacing: -.01em; color: var(--content);
+}
+.resume-entry-body {
+  font-size: 12.5px; line-height: 1.7; color: var(--content-2); white-space: pre-line;
+}

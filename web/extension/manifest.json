@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "JobPilot 采集",
-  "version": "1.2.0",
+  "version": "1.3.1",
   "description": "在你自己浏览岗位页面时,把页面自己收到的岗位数据交给你本机的 JobPilot。不读取 Cookie、不上传登录凭证。",
   "permissions": [
     "storage",
@@ -10,6 +10,12 @@
     "alarms"
   ],
   "host_permissions": [
+    "https://www.zhipin.com/*",
+    "https://*.zhipin.com/*",
+    "https://www.zhaopin.com/*",
+    "https://*.zhaopin.com/*",
+    "https://*.yupao.com/*",
+    "https://*.yupaojz.com/*",
     "http://127.0.0.1/*",
     "http://localhost/*"
   ],
@@ -39,7 +45,8 @@
         "interceptor.js"
       ],
       "run_at": "document_start",
-      "world": "MAIN"
+      "world": "MAIN",
+      "all_frames": false
     },
     {
       "matches": [
@@ -54,7 +61,8 @@
         "relay.js"
       ],
       "run_at": "document_start",
-      "world": "ISOLATED"
+      "world": "ISOLATED",
+      "all_frames": false
     }
   ]
 }

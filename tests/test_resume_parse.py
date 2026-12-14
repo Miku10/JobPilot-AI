@@ -114,6 +114,24 @@ def main():
     names = {k: (v or {}).get("value") for k, v in p2["fields"].items() if k == "name"}
     check("姓名=陈立", names.get("name") == "陈立", str(names))
 
+    print("5) 技能被连成一串时必须拆开")
+    blob = "AgentDockerFastAPIGitKubernetesLinuxMySQLPostgreSQLPythonRedisSQLSpringVue"
+    got = resume_service.normalize_skills(blob)
+    check("无分隔符长串被拆成多项", len(got) >= 8, str(got))
+    check("拆出的每项都是词表里的词", all(g in resume_service.SKILL_VOCAB for g in got), str(got))
+    check("中文顿号分隔正常",
+          resume_service.normalize_skills("Python、FastAPI、Docker") == ["Python", "FastAPI", "Docker"],
+          str(resume_service.normalize_skills("Python、FastAPI、Docker")))
+    check("英文逗号分隔正常",
+          resume_service.normalize_skills("Python, FastAPI, Docker") == ["Python", "FastAPI", "Docker"],
+          str(resume_service.normalize_skills("Python, FastAPI, Docker")))
+    check("单个技能不被误拆",
+          resume_service.normalize_skills("Python") == ["Python"],
+          str(resume_service.normalize_skills("Python")))
+    check("列表里的脏字符串也被拆",
+          "Docker" in resume_service.normalize_skills(["Python", blob]),
+          str(resume_service.normalize_skills(["Python", blob])))
+
     print()
     if failures:
         print(f"{passed} passed, {len(failures)} failed")

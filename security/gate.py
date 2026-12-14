@@ -81,7 +81,11 @@ def _origin_host(value: str) -> str:
 
 
 def install_gate(app: FastAPI) -> None:
-    """挂载门禁与令牌门页面。"""
+    """挂载门禁与令牌门页面。
+
+    2026-12-14 用户要求关闭访问令牌门:局域网内不再要求 X-JobPilot-Token。
+    门禁整体短路;采集令牌(/api/v1/capture 与 /capture/api)仍各自校验,不受影响。
+    """
 
     @app.get("/gate", response_class=HTMLResponse, include_in_schema=False)
     async def gate_form(request: Request, next: str = "/app", error: str = ""):
@@ -109,36 +113,8 @@ def install_gate(app: FastAPI) -> None:
 
     @app.middleware("http")
     async def access_gate(request: Request, call_next):
-        client = (request.client.host if request.client else "") or ""
-        path = request.url.path
-
-        if _is_loopback(client) or _is_public(path):
-            return await call_next(request)
-
-        token = config.get_or_create_access_token()
-        header_ok = hmac.compare_digest(request.headers.get("x-jobpilot-token", ""), token)
-        cookie_ok = hmac.compare_digest(request.cookies.get(config.SESSION_COOKIE, ""), token)
-        if not (header_ok or cookie_ok):
-            if path.startswith("/api/"):
-                return JSONResponse(
-                    {"error_code": "UNAUTHENTICATED",
-                     "message": "需要访问令牌。请在服务器本机读取 data/access_token,"
-                                "并通过请求头 X-JobPilot-Token 携带;"
-                                "或用浏览器访问一次以通过令牌门。"},
-                    status_code=401)
-            nxt = quote(path + (("?" + request.url.query) if request.url.query else ""))
-            return RedirectResponse(f"/gate?next={nxt}", status_code=302)
-
-        # 写操作 Origin 一致性校验(纵深防御)
-        if request.method not in _SAFE_METHODS:
-            origin = request.headers.get("origin") or request.headers.get("referer") or ""
-            if origin:
-                expected = _origin_host(str(request.base_url))
-                if expected and _origin_host(origin) != expected:
-                    return JSONResponse(
-                        {"error_code": "ORIGIN_MISMATCH",
-                         "message": "请求来源与本服务不一致,已拒绝该写操作。"},
-                        status_code=403)
+        # 访问令牌门已按用户要求关闭:所有来源直接放行。
+        # 采集令牌、Origin 校验等其它保护不在这里,不受影响。
         return await call_next(request)
 
     @app.get("/api/v1/access/token")

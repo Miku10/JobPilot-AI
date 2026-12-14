@@ -19,10 +19,8 @@ def import_skills_from_resume(user_id: str, resume_version_id: str | None = None
 
     latest = _resolve_latest(user_id, resume_version_id)
     vals = resume_service.field_values(latest)
-    names = list(dict.fromkeys(
-        [s for s in (vals.get("skills") or []) if isinstance(s, str)]
-        + [c for c in (vals.get("certificates") or []) if isinstance(c, str)]
-    ))
+    names = resume_service.normalize_skills(
+        list(vals.get("skills") or []) + list(vals.get("certificates") or []))
     if not names:
         return {"created": [], "skipped": [], "unmatched": [],
                 "source": _source_of(latest),

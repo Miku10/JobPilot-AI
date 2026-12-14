@@ -160,13 +160,20 @@ function check(name, cond, extra) {
     check("fetch 相对路径命中", hits.length >= 1, `实际 ${hits.length} 条`);
   }
 
-  // ---------- 6. 重复注入保护 ----------
+  // ---------- 6. 重复注入:心跳照发,但钩子不重复包 ----------
   {
     const { sandbox, messages } = makeSandbox();
-    const before = messages.length;
+    const firstFetch = sandbox.window.fetch;
+    await tick();
+    const before = messages.filter((m) => m.data.kind === "hook").length;
     vm.runInContext(fs.readFileSync(SRC, "utf8"), sandbox);
     await tick();
-    check("重复注入不重复挂钩子", sandbox.window.__jpHooked === true && messages.length === before);
+    const after = messages.filter((m) => m.data.kind === "hook").length;
+
+    check("重复注入仍会补发心跳(证明钩子在)", after > before, `${before} -> ${after}`);
+    check("重复注入不重复包 fetch", sandbox.window.fetch === firstFetch);
+    check("重复注入不重复包 XHR.send",
+      !String(sandbox.XMLHttpRequest.prototype.send).includes("__jpUrl__2"));
   }
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

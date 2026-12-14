@@ -25,8 +25,9 @@ async function initSite() {
     const cands = (r.candidates || []).map((c) => `${c.sel} ×${c.count} 最长${c.maxLen}`).join("\n");
     const f = r.fields || {};
     out(`当前页:${escapeHtml(r.siteName || r.host)} · 正文 ${r.length} 字符<br/>
-      <b>详情区锁定:${r.scoped ? "是" : "否"}</b>(${r.scopeLen || 0} 字符)<br/>
-      读到的字段:标题 <code>${escapeHtml(f.title || "空")}</code> · 公司 <code>${escapeHtml(f.company_name || "空")}</code> · 薪资 <code>${escapeHtml(f.salary_text || "空")}</code><br/>
+      <b>详情区锁定:${r.scoped ? "是" : "否"}</b>(${r.scopeLen || 0} 字符)·
+      <b>职位描述:${r.descLen || 0} 字</b><br/>
+      读到的字段:标题 <code>${escapeHtml(f.title || "空")}</code> · 公司 <code>${escapeHtml(f.company_name || "空")}</code> · 薪资 <code>${escapeHtml(f.salary_text || "空")}</code> · 城市 <code>${escapeHtml(f.city || "空")}</code><br/>
       <details><summary>选择器命中(诊断)</summary><pre style="white-space:pre-wrap;font-size:10.5px">${escapeHtml(cands || "无命中")}</pre></details>`);
   } else {
     out(`读不到此页:${escapeHtml((r && r.error) || "未知原因")}`);
@@ -40,7 +41,7 @@ function escapeHtml(s) {
 
 $("go").onclick = async () => {
   const btn = $("go");
-  btn.disabled = true; btn.textContent = "采集中…";
+  btn.disabled = true; btn.textContent = "采集中…(薪资需等接口,约 6 秒)";
   try {
     const tab = await activeTab();
     const siteName = $("siteName").value.trim();
@@ -105,10 +106,19 @@ const PLATFORM_BY_HOST = [[/zhipin\.com$/i, "boss"], [/zhaopin\.com$/i, "zhaopin
 async function refreshArm() {
   const btn = $("arm");
   if (!btn) return;
-  const st = await chrome.runtime.sendMessage({ type: "status" });
+  let st = await chrome.runtime.sendMessage({ type: "status" });
+  let injectInfo = null;
+  if (st && st.armed) {
+    // 打开弹窗就补注入一次:扩展重载/更新后,已在打开状态的页面没有钩子,
+    // 靠这一步当场恢复,不需要用户手动刷新页面。
+    const tab = await activeTab();
+    const p = await chrome.runtime.sendMessage({ type: "ping", tabId: tab && tab.id });
+    if (p && p.ok) { st = p; injectInfo = p.injected || null; }
+  }
   const s = (st && st.seen) || {};
   const hooked = (s.hooked || 0) > 0;
   const relayed = (s.relays || 0) > 0;
+  const injectErr = (injectInfo || []).filter((x) => x[1] !== "ok");
   if (st && st.armed) {
     btn.textContent = "结束旁听并入库";
     btn.className = "primary";
@@ -118,15 +128,16 @@ async function refreshArm() {
       + `<br>本页共看到 <b>${s.total || 0}</b> 个响应，命中岗位接口 <b>${s.hit || 0}</b> 个，解析出岗位 <b>${s.jobs || 0}</b> 条`
       + ((st && st.error) ? `<br><b style="color:#b3261e">操作失败：${escapeHtml(st.error)}</b>` : "");
     if (hooked && relayed && (s.total || 0) === 0) {
-      line += `<br>钩子都装上了、页面却没发匹配的接口请求：请确认本页是否真的在列表/详情页，`
+      line += `<br>钩子都装上了、页面却没发匹配的接口请求:请确认本页是否真的在列表/详情页,`
         + `或把地址栏里的接口 URL 发给我。`;
-    } else if (!hooked) {
-      line += `<br><b>拦截器没装上</b>：请在 chrome://extensions 里点插件右侧的刷新↻，`
-        + `然后<strong>重新打开本页</strong>再点一次旁听。`;
+    } else if (!hooked || !relayed) {
+      line += `<br><b>补注入失败或未生效</b>:请确认本页是 zhipin.com / zhaopin.com / yupao.com 的页面,`
+        + `并在 chrome://extensions 里确认插件已启用、无报错。`
+        + (injectErr.length ? `<br><span style="color:#b3261e">${injectErr.map((x) => `${x[0]}: ${x[1]}`).join("; ")}</span>` : "");
     } else if ((s.hit || 0) === 0) {
-      line += `<br>钩子已装上但没有命中岗位接口。最近看到的：${escapeHtml(s.lastUrl || "无")}`;
+      line += `<br>钩子已装上但没有命中岗位接口。最近看到的:${escapeHtml(s.lastUrl || "无")}`;
     } else {
-      line += `<br>最近命中：${escapeHtml(s.lastUrl || "")}`;
+      line += `<br>最近命中:${escapeHtml(s.lastUrl || "")}`;
     }
     $("armState").innerHTML = line;
   } else {

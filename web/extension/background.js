@@ -63,6 +63,15 @@ async function runInPage(tabId) {
   }
 }
 
+const PLATFORM_BY_HOST = [[/zhipin\.com$/i, "boss"], [/zhaopin\.com$/i, "zhaopin"],
+                          [/yupao(jz)?\.com$/i, "yupao"]];
+
+function platformOf(host) {
+  const h = String(host || "");
+  for (const [re, code] of PLATFORM_BY_HOST) if (re.test(h)) return code;
+  return "boss";
+}
+
 async function capture(tabId, siteNameOverride) {
   const cfg = await getConfig();
   if (!cfg.token) return { ok: false, error: "还没配置采集令牌:点插件图标→设置,粘贴 JobPilot 的令牌" };
@@ -74,6 +83,34 @@ async function capture(tabId, siteNameOverride) {
   }
 
   const siteName = (siteNameOverride || "").trim() || siteNameFor(page.host);
+
+  // 薪资/城市在 BOSS 上是字体混淆,DOM 读出来是空的。
+  // 如果用户没开旁听,这里临时开 6 秒:先补注入,再等页面自己的接口响应进来,
+  // 用明文补上 DOM 读不到的字段。已经有新鲜数据就跳过,不重复等。
+  let fresh = lastDetail && lastDetail.page === page.url && Date.now() - lastDetail.at < 120000;
+  if (!fresh && isJobUrl(page.url)) {
+    const prev = arm;
+    arm = { platform: platformOf(page.host), siteName, started: Date.now(), count: 0, tabId };
+    await ensureInjected(tabId);
+    await new Promise((r) => setTimeout(r, 6000));
+    fresh = lastDetail && lastDetail.page === page.url && Date.now() - lastDetail.at < 15000;
+    arm = prev;
+    await persist();
+  }
+
+  const fields = Object.assign({}, page.fields || {});
+  if (fresh) {
+    const d = lastDetail.rec;
+    if (!fields.salary_text && d.salary) fields.salary_text = d.salary;
+    if (!fields.city && d.city) fields.city = [d.city, d.district].filter(Boolean).join("·");
+    if (!fields.company_name && d.company) fields.company_name = d.company;
+    if (!fields.title && d.title) fields.title = d.title;
+    // 岗位描述:DOM 在 BOSS 上是字体混淆的,接口正文才是明文。
+    // 只有接口更长时才覆盖(后端也会再比一次长度)。
+    if (d.desc && String(d.desc).length > String(fields.description_text || "").length) {
+      fields.description_text = String(d.desc).slice(0, 6000);
+    }
+  }
   const body = JSON.stringify({
     token: cfg.token,
     page_url: page.url,
@@ -82,8 +119,8 @@ async function capture(tabId, siteNameOverride) {
     attested: true,
     client: "extension",       // 标记采集客户端
     site_name: siteName,       // 用户可改的站点名称,用于来源标记
-    page_fields: page.fields || {},   // 详情区读到的标题/公司/薪资/城市
-    scoped: !!page.scoped,            // 是否成功锁定详情区(左列表右详情同屏时很关键)
+    page_fields: fields,       // 详情区读到的标题/公司/薪资/城市(含接口补全)
+    scoped: !!page.scoped,     // 是否成功锁定详情区(左列表右详情同屏时很关键)
   });
 
   const base = String(cfg.endpoint || "").replace(/\/+$/, "");
@@ -171,6 +208,49 @@ async function clearState() {
   } catch (e) { /* 忽略 */ }
 }
 
+// ── 按需注入(参考 JobCopilot:不赌 manifest 注入是否生效) ──
+// manifest 的 content_scripts 只在“页面加载时”注入。如果扩展是在页面之后才
+// 重载/安装的,当前这个页面就永远没有钩子 —— 弹窗会一直显示“拦截器未收到心跳”。
+// 这里用 chrome.scripting.executeScript 直接补一次,两段分别指定 world。
+const JOB_DOMAINS = ["zhipin.com", "zhaopin.com", "yupao.com", "yupaojz.com"];
+
+function isJobUrl(url) {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return JOB_DOMAINS.some((d) => h === d || h.endsWith("." + d));
+  } catch (e) {
+    return false;
+  }
+}
+
+async function ensureInjected(tabId) {
+  const out = [];
+  for (const [file, world] of [["interceptor.js", "MAIN"], ["relay.js", "ISOLATED"]]) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId, allFrames: false },
+        files: [file],
+        world,
+        injectImmediately: true,
+      });
+      out.push([file, "ok"]);
+    } catch (e) {
+      out.push([file, String((e && e.message) || e).slice(0, 140)]);
+    }
+  }
+  return out;
+}
+
+chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+  if (!info || info.status !== "complete") return;
+  await hydrate();
+  if (!arm || !arm.tabId || String(arm.tabId) !== String(tabId)) return;
+  if (tab && tab.url && !isJobUrl(tab.url)) return;
+  const r = await ensureInjected(tabId);
+  arm.inject = r;
+  await persist();
+});
+
 const ALIASES = {
   job_id: ["encryptJobId", "jobId", "id", "positionId"],
   title: ["jobName", "title", "positionName", "jobTitle"],
@@ -180,11 +260,14 @@ const ALIASES = {
   district: ["areaDistrict", "areaName", "districtName"],
   experience: ["jobExperience", "experienceName"],
   degree: ["jobDegree", "degreeName"],
-  labels: ["jobLabels", "tags", "skills"],
+  labels: ["jobLabels", "skillLabel", "skillTags", "tags", "skills", "positionLabel"],
   stage: ["brandStageName", "financeStage"],
   industry: ["brandIndustry", "industryName"],
   scale: ["brandScaleName", "companySize"],
-  desc: ["jobDescription", "description", "jobDesc"],
+  // BOSS 详情接口用 postDescription,列表接口常用 jobDescription;
+  // 此前只认后者,于是详情页采集时岗位描述整段丢失(截图里只剩"1-3年/本科/100-499人")。
+  desc: ["postDescription", "jobDescription", "description", "jobDesc", "content",
+         "jobDetail", "positionDesc"],
 };
 
 // 明确不上报的字段:招聘者身份与凭证类
@@ -204,33 +287,58 @@ function pick(raw) {
   return rec;
 }
 
+function stripHtml(s) {
+  return String(s || "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>\s*<p[^>]*>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+// 从响应里提取岗位记录。
+// 关键:BOSS 的**详情接口** job/detail.json 返回的是单个对象
+// (zpData.jobInfo.postDescription),不是数组。此前只收集"对象数组",
+// 于是详情响应里的岗位描述永远不会被提取 —— 入库只剩标签行。
+// 现在同时支持:数组里的每条记录(列表接口)+ 带标题的单个对象(详情接口)。
 function extractJobs(obj) {
-  const lists = [];
+  const out = [];
+  const seen = new Set();
+
+  const take = (raw) => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    const rec = pick(raw);
+    if (!rec.title) return;
+    if (rec.desc) rec.desc = stripHtml(rec.desc).slice(0, 6000);
+    if (!rec.desc && !rec.salary && !rec.company) return;   // 只有标题的碎片不要
+    const key = rec.job_id || `${rec.title}|${rec.company || ""}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(rec);
+  };
+
   (function walk(node, depth) {
-    if (depth > 4 || !node) return;
+    if (depth > 6 || !node || out.length >= 80) return;
     if (Array.isArray(node)) {
-      if (node.length && node.every((x) => x && typeof x === "object")) lists.push(node);
-      node.slice(0, 4).forEach((v) => walk(v, depth + 1));
+      node.slice(0, 80).forEach((v) => walk(v, depth + 1));
       return;
     }
-    if (typeof node === "object") Object.values(node).forEach((v) => walk(v, depth + 1));
-  })(obj, 0);
-  const out = [];
-  for (const list of lists) {
-    for (const raw of list) {
-      if (!raw || typeof raw !== "object") continue;
-      const rec = pick(raw);
-      if (rec.title) out.push(rec);
+    if (typeof node === "object") {
+      take(node);
+      Object.values(node).forEach((v) => walk(v, depth + 1));
     }
-    if (out.length >= 60) break;
-  }
+  })(obj, 0);
+
   return out;
 }
 
 async function flush() {
-  if (!buffer.length || !arm) return 0;
+  if (!buffer.length || !arm) return { sent: 0 };
   const cfg = await getConfig();
-  if (!cfg.token) return 0;
+  if (!cfg.token) return { sent: 0, error: "还没配置采集令牌" };
   const items = buffer.splice(0, buffer.length);
   const base = String(cfg.endpoint || "").replace(/\/+$/, "");
   try {
@@ -242,16 +350,22 @@ async function flush() {
                              site_name: arm.siteName, records: items }),
     });
     const d = await r.json().catch(() => ({}));
-    arm.count += (d && (d.imported || d.collected)) || 0;
-    arm.lastError = null;
-    await persist();
-    return items.length;
-  } catch (e) {
-    // 失败要把数据放回去,否则这一批就静默消失了
+    if (r.ok && d && d.ok) {
+      arm.count += (d.imported || d.collected) || 0;
+      arm.lastError = null;
+      await persist();
+      return { sent: items.length, imported: d.imported || 0 };
+    }
+    // 服务端拒绝(令牌错/字段不合规):数据放回,错误显示给用户,不再静默
     buffer.unshift(...items);
-    arm.lastError = String(e && e.message || e).slice(0, 160);
+    arm.lastError = `上报被拒 HTTP ${r.status}: ${String((d && d.message) || r.statusText).slice(0, 120)}`;
     await persist();
-    return 0;
+    return { sent: 0, error: arm.lastError };
+  } catch (e) {
+    buffer.unshift(...items);
+    arm.lastError = `连不上 ${base}(${String((e && e.message) || e).slice(0, 120)})`;
+    await persist();
+    return { sent: 0, error: arm.lastError };
   }
 }
 
@@ -262,6 +376,21 @@ function schedulePersist() {
     persistTimer = null;
     try { await persist(); } catch (e) { /* 忽略 */ }
   }, 700);
+}
+
+// 详情接口(单条岗位):BOSS 详情页的薪资/城市是字体混淆的,DOM 读出来是空的,
+// 但页面自己收到的接口响应里是明文。旁听期间把最近一条详情记录下来,
+// 「采集当前页」时用它补上 DOM 读不到的字段。
+let lastDetail = null;
+
+function detailFrom(recs, pageUrl) {
+  if (!recs || !recs.length) return null;
+  const id = String(pageUrl || "").match(/job_detail\/([^.?/]+)/);
+  if (id) {
+    const hit = recs.find((r) => r.job_id && String(r.job_id) === id[1]);
+    if (hit) return hit;
+  }
+  return recs.length === 1 ? recs[0] : null;
 }
 
 function handleEvent(msg) {
@@ -283,6 +412,8 @@ function handleEvent(msg) {
   seen.lastAt = Date.now();
   const recs = extractJobs(msg.json);
   if (recs.length) { seen.matched += 1; seen.jobs += recs.length; }
+  const detail = detailFrom(recs, msg.page);
+  if (detail) lastDetail = { rec: detail, page: msg.page, at: Date.now() };
   if (recs.length && arm) {
     buffer.push(...recs);
     if (buffer.length >= 30) flush();
@@ -297,7 +428,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
   // 本监听器只接管采集会话相关消息;其余(capture/probe)交给上面那个监听器。
   // 若在这里对未知类型也回一句,会把「采集当前页」的响应抢掉。
-  const mine = ["jp_evt", "api_payload", "arm", "disarm", "status"];
+  const mine = ["jp_evt", "api_payload", "arm", "disarm", "status", "ping"];
   if (!mine.includes(msg.type)) return;
   (async () => {
     await hydrate();
@@ -307,22 +438,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     if (msg.type === "arm") {
       arm = { platform: msg.platform || "boss", siteName: msg.siteName || "",
-              started: Date.now(), count: 0 };
+              started: Date.now(), count: 0, tabId: msg.tabId || null };
       buffer = [];
       seen = freshSeen();
-      // 钩子来自 manifest 的静态 content_scripts(world:MAIN),
-      // 但必须重载一次页面:保证钩子比页面自己的首次接口请求更早装上。
-      // 不用 chrome.scripting.registerContentScripts 动态注册 ——
-      // 那要求 hosts 授权,而插件只申请了 127.0.0.1,会静默失败。
       if (msg.tabId) {
+        // 先补一次注入(页面可能早就加载完了,manifest 注入已错过时机),
+        // 再重载页面拿一份干净的拦截窗口;onUpdated 里还会再补一次。
+        arm.inject = await ensureInjected(msg.tabId);
         chrome.tabs.reload(msg.tabId, { bypassCache: true }).catch((e) => {
-          arm.error = "无法重载页面:" + (e && e.message || e);
+          arm.error = "无法重载页面:" + ((e && e.message) || e);
         });
       } else {
         arm.error = "读不到当前标签页,请在本页重新点击";
       }
       await persist();
-      sendResponse({ ok: true });
+      sendResponse({ ok: true, inject: arm.inject || null });
+      return;
+    }
+    if (msg.type === "ping") {
+      // 弹窗打开时调用:补注入 + 等心跳回传。用户不用刷新页面也能恢复。
+      const injected = msg.tabId ? await ensureInjected(msg.tabId) : [];
+      await new Promise((r) => setTimeout(r, 500));
+      await persist();
+      sendResponse({ ok: true, injected, armed: !!arm, seen,
+                     buffered: buffer.length, count: arm ? arm.count : 0,
+                     error: arm && (arm.error || arm.lastError),
+                     platform: arm && arm.platform, siteName: arm && arm.siteName });
       return;
     }
     if (msg.type === "disarm") {

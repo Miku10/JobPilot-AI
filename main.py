@@ -329,6 +329,10 @@ def api_list_resumes(request: Request):
                 v["value_masked"] = sanitizer.mask_sensitive(v["value"])
                 v["value"] = v["value_masked"]
                 v["masked"] = True
+            # 技能/证书:历史数据里存过一整串拼接值(单行修正框把数组压成了字符串),
+            # 这里读出时拆回列表,否则界面上是一个巨大的"技能"。
+            if k in ("skills", "certificates") and v.get("value") not in (None, "", [], {}):
+                v["value"] = resume_service.normalize_skills(v["value"])
         d["fields"] = fields
         d["needs_review_keys"] = parsed.get("needs_review_keys", [])
         out.append(d)

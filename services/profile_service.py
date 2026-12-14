@@ -63,6 +63,47 @@ def update_profile(profile_id: str, user_id: str, payload: dict) -> dict:
     return get_profile(profile_id, user_id)
 
 
+def _clean_skills(items) -> list[str]:
+    """技能列表归一:拆开历史脏数据里连成一串的值,并去重。"""
+    from . import resume_service
+
+    return resume_service.normalize_skills(items or [])
+
+
+def _clean_experience(items) -> list:
+    """经历列表归一。
+
+    历史脏数据里出现过两种坏形态,都会让界面上每个字单独成一行:
+    - 字符串被逐字符拆开;
+    - 每个字被包成一个条目 dict(``{"org": "智", "text": "智"}``)。
+    这里把连续的单字符条目合并回一段,正常条目保持原样。
+    """
+    def char_of(item):
+        if isinstance(item, str) and len(item) <= 1:
+            return item
+        if isinstance(item, dict):
+            vals = [str(item.get(k) or "") for k in ("org", "role", "text", "period")]
+            vals = [v for v in vals if v]
+            if vals and all(len(v) <= 1 for v in vals) and len(set(vals)) == 1:
+                return vals[0]
+        return None
+
+    out = []
+    buf = []
+    for item in items or []:
+        ch = char_of(item)
+        if ch is not None:
+            buf.append(ch)
+            continue
+        if buf:
+            out.append("".join(buf))
+            buf = []
+        out.append(item)
+    if buf:
+        out.append("".join(buf))
+    return out
+
+
 def get_profile(profile_id: str, user_id: str) -> dict | None:
     row = database.get_conn().execute(
         "SELECT * FROM career_profiles WHERE id=? AND user_id=?", (profile_id, user_id)
@@ -70,7 +111,9 @@ def get_profile(profile_id: str, user_id: str) -> dict | None:
     if not row:
         return None
     d = dict(row)
-    for k in ("skills", "experience", "education", "certificates", "source_resume_ids"):
+    d["skills"] = _clean_skills(json.loads(d["skills"] or "[]"))
+    d["experience"] = _clean_experience(json.loads(d["experience"] or "[]"))
+    for k in ("education", "certificates", "source_resume_ids"):
         d[k] = json.loads(d[k] or "[]")
     d["preferences"] = json.loads(d["preferences"] or "{}")
     d["constraints"] = json.loads(d.pop("constraints_json") or "{}")
@@ -84,7 +127,9 @@ def list_profiles(user_id: str) -> list[dict]:
     out = []
     for row in rows:
         d = dict(row)
-        for k in ("skills", "experience", "education", "certificates", "source_resume_ids"):
+        d["skills"] = _clean_skills(json.loads(d["skills"] or "[]"))
+        d["experience"] = _clean_experience(json.loads(d["experience"] or "[]"))
+        for k in ("education", "certificates", "source_resume_ids"):
             d[k] = json.loads(d[k] or "[]")
         d["preferences"] = json.loads(d["preferences"] or "{}")
         d["constraints"] = json.loads(d.pop("constraints_json") or "{}")
@@ -133,8 +178,8 @@ def draft_from_resume(user_id: str) -> dict:
         return {"available": False, "reason": "还没有已解析的简历;上传简历后画像会自动带出内容。"}
 
     vals = resume_service.field_values(latest)
-    parsed_skills = [s for s in (vals.get("skills") or []) if isinstance(s, str)]
-    certs = [c for c in (vals.get("certificates") or []) if isinstance(c, str)]
+    parsed_skills = resume_service.normalize_skills(vals.get("skills") or [])
+    certs = resume_service.normalize_skills(vals.get("certificates") or [])
     skills = list(dict.fromkeys(parsed_skills + certs))
 
     def _exp_text(x):

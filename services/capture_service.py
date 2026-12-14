@@ -414,6 +414,14 @@ def capture_job(user_id: str, payload: dict) -> dict:
             city_hint = re.sub(r"(·.*|市|区.*)$", "", pf["city"].strip())
             if 2 <= len(city_hint) <= 6:
                 fields["city"] = city_hint
+        # 岗位描述:BOSS 详情页正文是字体混淆的,DOM 取到的是空/乱码;
+        # 插件从详情接口拿到的 postDescription 才是明文。
+        if isinstance(pf.get("description_text"), str) and pf["description_text"].strip():
+            api_desc = pf["description_text"].strip()[:6000]
+            cur = (fields.get("description_text") or "").strip()
+            # 只在接口正文更长时采用,避免把已经拿到的内容覆盖掉
+            if len(api_desc) > len(cur):
+                fields["description_text"] = api_desc
 
     # 字体混淆兜底:BOSS 的薪资数字用自定义字形渲染,DOM 取到的字形可能被解析成 0
     # (实测入库成「00-00K·00薪」)。全 0 一律按"未识别"处理 —— 错数字比空值危害大。

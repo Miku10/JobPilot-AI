@@ -373,6 +373,23 @@ async function renderPage(page) {
 // 它不再是一个要用户创建/填写的东西:简历解析后由后台自动派生一条,匹配直接用它。
 // 这里只保留一个**只读视图**,让人能看见"系统从我简历里读到了什么";
 // 要改就去改简历,不在这里重录一遍。
+// 技能列表归一:历史数据里存过一整串拼接值(无分隔符),
+// 读出来要拆成独立标签,否则界面上是一个巨大的"技能"。
+function splitSkillList(value) {
+  if (value == null) return [];
+  if (Array.isArray(value)) return value.flatMap(splitSkillList);
+  const text = String(value).trim();
+  if (!text) return [];
+  const sep = text.split(/[,，、;；/|｜\n]+/).map((s) => s.trim()).filter(Boolean);
+  if (sep.length > 1) return [...new Set(sep)];
+  const blob = sep[0];
+  if (blob.length > 20) {
+    const camel = blob.split(/(?<=[a-z0-9])(?=[A-Z])/).map((s) => s.trim()).filter(Boolean);
+    if (camel.length > 1) return camel;
+  }
+  return [blob];
+}
+
 async function openProfileModal() {
   const draft = await api("GET", "/career-profiles/draft").catch(() => ({ available: false }));
   const profile = (state.profiles || [])[0] || null;
@@ -388,7 +405,7 @@ async function openProfileModal() {
   }
   const p = profile || {};
   const prefs = p.preferences || {};
-  const skills = (p.skills || []).slice(0, 24);
+  const skills = splitSkillList(p.skills).slice(0, 24);
   const exp = (p.experience || []).slice(0, 6);
   const certs = (p.certificates || []).map((c) => (typeof c === "string" ? c : c && c.name)).filter(Boolean);
   const cities = (prefs.cities || []).join(" / ") || "未识别";
@@ -416,11 +433,17 @@ async function openProfileModal() {
       <div class="tag-cloud">${skills.length ? skills.map((s) => `<span class="tag">${esc(s)}</span>`).join("") : '<span class="note">简历里没有识别到技能</span>'}</div></div>
     ${certs.length ? `<div class="field"><label>证书</label><div class="tag-cloud">${certs.map((c) => `<span class="tag gray">${esc(c)}</span>`).join("")}</div></div>` : ""}
     <div class="field"><label>经历 ${confOf("experience")}</label>
-      ${exp.length ? exp.map((e) => `
+      ${exp.length ? exp.map((e) => {
+        // 历史脏数据:经历曾被存成字符串(或逐字拆开的单字符数组)。
+        // 字符串直接当对象渲染会让每个字单独成一行(截图里的"智/能/工/单")。
+        if (typeof e === "string") return `<div class="archive-exp"><span class="note">${esc(e)}</span></div>`;
+        const head = [e.org, e.role, e.period].filter(Boolean).join(" · ");
+        return `
         <div class="archive-exp">
-          <strong>${esc(e.org || "未识别单位")}</strong>
-          <span class="note">${esc([e.role, e.period].filter(Boolean).join(" · ") || "")}</span>
-        </div>`).join("") : '<span class="note">简历里没有识别到经历</span>'}
+          ${head ? `<strong>${esc(head)}</strong>` : ""}
+          ${Array.isArray(e.details) && e.details.length ? `<span class="note">${esc(e.details.join("；"))}</span>` : ""}
+        </div>`;
+      }).join("") : '<span class="note">简历里没有识别到经历</span>'}
     </div>
     <div class="modal-actions">
       <button class="btn btn-secondary" onclick="closeModal()">关闭</button>
@@ -918,7 +941,7 @@ function resumeCardHtml(fields) {
   const entryHtml = (e) => {
     const head = (e && typeof e === "object") ? e : { details: [String(e)] };
     const title = [head.org, head.role].filter(Boolean).join(" · ");
-    const details = Array.isArray(head.details) ? head.details.filter(Boolean).slice(0, 6) : [];
+    const details = Array.isArray(head.details) ? head.details.filter(Boolean) : [];
     return `<div class="resume-entry">
         ${title || head.period ? `<div class="resume-entry-head">
           ${title ? `<b>${esc(title)}</b>` : ""}
@@ -1001,7 +1024,7 @@ function fieldValueText(value) {
   return value.map((x) => {
     if (x && typeof x === "object") {
       const head = [x.org, x.role, x.period].filter(Boolean).join(" · ");
-      const body = Array.isArray(x.details) ? x.details.slice(0, 2).join("；") : (x.content || "");
+      const body = Array.isArray(x.details) ? x.details.join("；") : (x.content || "");
       return head || body || JSON.stringify(x);
     }
     return String(x);
@@ -2166,8 +2189,8 @@ async function renderCareer() {
     </div>
     <div id="csBody"><p class="note">加载中…</p></div>`;
   const load = async () => {
-    const [skills, summary, gaps] = await Promise.all([
-      api("GET", "/career/skills"), api("GET", "/career/profile"), api("GET", "/career/gap-analysis").catch(() => []),
+    const [skills, summary] = await Promise.all([
+      api("GET", "/career/skills"), api("GET", "/career/profile"),
     ]);
     const statusTag = (k) => {
       const [text, tone] = LABELS.skill_status[k] || [k, "gray"];
@@ -2200,10 +2223,6 @@ async function renderCareer() {
             <div class="list-row"><span>证据总数 / 已验证</span><strong>${summary.evidence_total} / ${summary.evidence_verified}</strong></div>
             <div class="list-row"><span>状态分布</span><span class="note">${Object.entries(summary.status_distribution).map(([k,v])=>k+":"+v).join(" · ")||"—"}</span></div>
             <p class="note">${esc(summary.note)}</p>
-          </div>
-          <div class="card panel">
-            <h3>最近差距分析</h3>
-            ${gaps.length ? gaps.map((g) => `<div class="list-row"><div><strong>${esc(g.target_role_name)}</strong><div class="note">${esc(g.explanation)}</div><div class="note">${fmtTime(g.created_at)}</div></div><button class="btn btn-quiet btn-sm" onclick="growthFromGap('${g.id}')">加入成长计划</button></div>`).join("") : '<p class="note">尚无分析。点击上方按钮选择目标岗位。</p>'}
           </div>
         </div>
       </div>`;
@@ -2650,6 +2669,38 @@ window.factDelete = function (id) {
     renderPage("workshop");
   }).catch((e) => toast(e.message));
 };
+// 把草稿的 markdown 渲染成简历视图。
+// 此前直接把 `# 简历草稿…/- 条目` 原文塞进滚动框,读起来像源码而不是简历。
+function renderDraftHtml(md) {
+  const lines = String(md || "").split("\n");
+  let title = "";
+  let html = "";
+  let section = "";
+  let bullets = [];
+  const notes = [];
+  const flush = () => {
+    if (!section && !bullets.length) return;
+    html += `<div class="resume-section">${section ? `<h3>${esc(section)}</h3>` : ""}`
+      + `<div class="resume-timeline">${bullets.map((b) => `<div class="resume-entry"><div class="resume-entry-body">${esc(b)}</div></div>`).join("")}</div></div>`;
+    bullets = [];
+  };
+  for (const raw of lines) {
+    const ln = raw.trim();
+    if (!ln) continue;
+    if (ln.startsWith("# ")) { title = ln.slice(2).trim(); continue; }
+    if (ln.startsWith("## ")) { flush(); section = ln.slice(3).trim(); continue; }
+    if (ln.startsWith("> ")) { notes.push(ln.slice(2).trim()); continue; }
+    if (ln.startsWith("- ")) { bullets.push(ln.slice(2).trim()); continue; }
+    bullets.push(ln);
+  }
+  flush();
+  return `
+    ${title ? `<div class="draft-head"><h2>${esc(title)}</h2></div>` : ""}
+    ${html || '<p class="note">草稿正文为空。</p>'}
+    ${notes.length ? `<div class="source-status-note">${notes.map(esc).join(" ")}</div>` : ""}
+  `;
+}
+
 window.draftDetail = async function (id) {
   const drafts = await api("GET", "/resume/drafts");
   const d = drafts.find((x) => x.id === id);
@@ -2657,10 +2708,21 @@ window.draftDetail = async function (id) {
   const v = await api("POST", "/resume/claims/validate", { draft_id: id }).catch(() => null);
   openModal(`
     <div class="modal-head"><h3>草稿 · ${esc(d.target_role_name)}</h3><button class="modal-close" onclick="closeModal()">×</button></div>
-    <div class="card panel" style="white-space:pre-wrap;font-size:12px;line-height:1.8;max-height:240px;overflow:auto">${esc(d.draft_content)}</div>
-    <h3 style="font-size:13px;margin:12px 0 8px">陈述与事实关联</h3>
-    ${d.claims.map((cl) => `<div class="list-row"><div class="note">${esc(cl.claim_text)}<br/>事实: ${cl.fact_ids.join(", ") || "无"} · ${cl.source_status} · ${cl.review_status}</div>
+    <div class="card panel resume-card">
+      ${renderDraftHtml(d.draft_content)}
+      <div class="resume-foot">
+        <span>陈述 ${d.claims.length} 条</span>
+        <span>${d.claims.filter((c) => c.review_status === "approved").length} 已批准</span>
+        <span>${fmtTime(d.created_at)}</span>
+        <button class="btn btn-quiet btn-sm" style="margin-left:auto" onclick="draftEdit('${d.id}')">编辑</button>
+      </div>
+    </div>
+    <details class="resume-raw">
+      <summary>草稿原文与事实关联</summary>
+      <div class="card panel" style="white-space:pre-wrap;font-size:12px;line-height:1.8;margin-top:8px;max-height:240px;overflow:auto">${esc(d.draft_content)}</div>
+      ${d.claims.map((cl) => `<div class="list-row"><div class="note">${esc(cl.claim_text)}<br/>事实: ${cl.fact_ids.join(", ") || "无"} · ${cl.source_status} · ${cl.review_status}</div>
       ${cl.review_status === "pending" ? `<button class="btn btn-quiet btn-sm" onclick="claimApprove('${d.id}','${cl.id}')">批准</button>` : ""}</div>`).join("")}
+    </details>
     ${v ? `<p class="note">校验结果: <strong>${v.verdict === "pass" ? '<span class="system-ok">通过</span>' : '<span class="system-bad">需人工审核</span>'}</strong> ${v.issues.map((i) => esc(i.issue)).join("; ")}</p>` : ""}
     <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">关闭</button>
     ${d.status !== "reviewed" ? '<button class="btn btn-primary" onclick="draftReview(\'' + d.id + '\')">保存审核结果</button>' : ""}</div>`);

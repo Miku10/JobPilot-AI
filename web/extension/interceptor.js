@@ -6,9 +6,6 @@
 // (形如 /wapi/zpgeek/search/joblist.json?...)调接口的,于是每一条都判定不命中。
 // 现在先把 URL 解析成绝对地址,并把匹配改为"只看路径特征",不再依赖域名出现。
 (function () {
-  if (window.__jpHooked) return;
-  window.__jpHooked = true;
-
   const ORIGIN = location.origin;
 
   const abs = (u) => {
@@ -18,6 +15,28 @@
       return String(u || "");
     }
   };
+
+  const post = (payload) => {
+    try {
+      window.postMessage(Object.assign({ __jp_api: 1 }, payload), ORIGIN);
+    } catch (e) { /* 响应过大或不可序列化时忽略该条 */ }
+  };
+
+  // 心跳:证明"钩子确实装上了"。没有它就无法区分
+  // 「没注入」与「注入了但页面没发匹配的请求」。
+  // 放量三次:立即、300ms 后、1500ms 后 —— MAIN 与 ISOLATED 是并发注入的,
+  // relay 可能晚于钩子就位而漏掉首条。
+  const beat = () => post({ kind: "hook", href: location.href,
+                             frameTop: window === window.top });
+
+  // 心跳必须放在"是否已挂钩"的判断之前:
+  // 扩展重载后页面还开着时,后台会用 chrome.scripting.executeScript 补注入,
+  // 那一次注入必须重新发心跳,否则弹窗永远显示"拦截器未收到心跳"。
+  beat();
+  try { setTimeout(beat, 300); setTimeout(beat, 1500); } catch (e) { /* ignore */ }
+
+  if (window.__jpHooked) return;   // 钩子已装过:不重复包 fetch/XHR,但心跳照发
+  window.__jpHooked = true;
 
   // 岗位列表/详情接口的路径特征(与后端 collector.PLATFORMS 对齐,但按路径匹配)
   const PATTERNS = [
@@ -34,21 +53,6 @@
       return false;
     }
   };
-
-  const post = (payload) => {
-    try {
-      window.postMessage(Object.assign({ __jp_api: 1 }, payload), ORIGIN);
-    } catch (e) { /* 响应过大或不可序列化时忽略该条 */ }
-  };
-
-  // 心跳:证明"钩子确实装上了"。没有它就无法区分
-  // 「没注入」与「注入了但页面没发匹配的请求」,上一轮正是卡在这一点上。
-  // 放量三次:立即、300ms 后、以及首次捕获到任何响应时。
-  // 原因是 MAIN 与 ISOLATED 世界是并发注入的,relay 可能晚于钩子就位而漏掉首条。
-  const beat = () => post({ kind: "hook", href: location.href,
-                             frameTop: window === window.top });
-  beat();
-  try { setTimeout(beat, 300); setTimeout(beat, 1500); } catch (e) { /* ignore */ }
 
   let seenCount = 0;
   let hitCount = 0;

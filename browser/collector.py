@@ -64,11 +64,15 @@ _FIELD_ALIASES = {
     "district": ("areaName", "districtName", "regionName"),
     "experience": ("experienceName", "experience", "workYear"),
     "degree": ("degreeName", "degree", "education"),
-    "labels": ("jobLabels", "tags", "skillTags", "labels"),
+    "labels": ("jobLabels", "skillLabel", "skillTags", "tags", "labels", "positionLabel"),
     "stage": ("brandStageName", "financeStage", "stage"),
     "industry": ("brandIndustry", "industry", "industryName"),
     "scale": ("brandScaleName", "companySize", "scale"),
-    "desc": ("jobDescription", "description", "jobDesc", "content"),
+    # BOSS 详情接口字段是 postDescription,列表接口是 jobDescription;
+    # 只认后者时,详情页采集的岗位描述整段丢失。
+    "desc": ("postDescription", "jobDescription", "description", "jobDesc",
+             "content", "jobDetail", "positionDesc", "jobInfo", "detail",
+             "introduce", "intro"),
     "url": ("jobUrl", "url", "detailUrl", "encryptUrl"),
 }
 
@@ -246,10 +250,19 @@ def import_items(user_id: str, platform: str, items: list[dict], page_url: str) 
             track = "blue_collar" if _looks_blue(rec) else "white_collar"
             dkey = capture_service._dedupe(company, title, city, salary.get("period") or "negotiable")
             exists = tx.execute(
-                "SELECT id FROM jobs WHERE dedupe_key=? AND status='active'", (dkey,)).fetchone()
+                "SELECT id, description_text FROM jobs WHERE dedupe_key=? AND status='active'",
+                (dkey,)).fetchone()
             if exists:
-                tx.execute("UPDATE jobs SET last_seen_at=?, last_verified_at=?, updated_at=?,"
-                           " collect_method='cdp_api' WHERE id=?", (now, now, now, exists["id"]))
+                # 重复采集必须回写描述:此前只更新时间戳,于是第一次(描述为空)入库后,
+                # 用户再采集一次也补不回岗位描述(实测:详情页描述整段丢失后无法修复)。
+                old_desc = exists["description_text"] or ""
+                if desc and len(desc) > len(old_desc):
+                    tx.execute("UPDATE jobs SET description_text=?, content_hash=?,"
+                               " last_seen_at=?, last_verified_at=?, updated_at=? WHERE id=?",
+                               (desc, sanitizer.content_hash_text(desc), now, now, now, exists["id"]))
+                else:
+                    tx.execute("UPDATE jobs SET last_seen_at=?, last_verified_at=?, updated_at=? WHERE id=?",
+                               (now, now, now, exists["id"]))
                 skipped += 1
                 continue
             tx.execute(

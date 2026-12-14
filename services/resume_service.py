@@ -124,6 +124,49 @@ _LABELED_EXP_RE = re.compile(
     r"^((?:工作|项目|实习|校园|教育|学习)经[历验]|(?:工作|项目)经验)\s*[:：]\s*(.+)$")
 
 
+_SKILL_SEP_RE = re.compile(r"[,，、;；/|｜\n\r\t]+")
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def normalize_skills(value) -> list[str]:
+    """把技能统一成**列表**。
+
+    实测问题:解析本身产出的是列表,但「修正」用的是单行输入框,
+    用户点开又保存后,数组被写成了一个字符串 —— 界面上就出现
+    `AgentDockerFastAPIGitKubernetesLinuxMySQLPostgreSQLPythonRedisSQLSpringVue`
+    这样一个巨大的"技能"(截图里那串)。
+
+    处理顺序:分隔符 → 词表反查 → 驼峰边界 → 原样单条。
+    """
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        out: list[str] = []
+        for item in value:
+            out.extend(normalize_skills(item))
+        return list(dict.fromkeys(s for s in (x.strip() for x in out) if s))
+    text = str(value).strip()
+    if not text:
+        return []
+
+    parts = [p.strip() for p in _SKILL_SEP_RE.split(text) if p.strip()]
+    if len(parts) > 1:
+        return list(dict.fromkeys(parts))
+
+    blob = parts[0]
+    # 单个词却没有分隔符:先用技能词表反查能覆盖多少(最可靠,
+    # 因为这些词本来就是词表命中的结果),覆盖不足再按驼峰切。
+    if len(blob) > 20:
+        hits = [v for v in SKILL_VOCAB if v.lower() in blob.lower()]
+        covered = sum(len(h) for h in hits)
+        if hits and covered >= len(blob) * 0.5:
+            return sorted(dict.fromkeys(hits))
+        split = [p.strip() for p in _CAMEL_RE.split(blob) if p.strip()]
+        if len(split) > 1:
+            return split
+    return [blob]
+
+
 def _split_exp_entries(lines):
     """把简历正文切成结构化经历条目。
 
@@ -163,7 +206,7 @@ def _split_exp_entries(lines):
                     cur["role"] = tail[:40]
                     detail = ""
             if detail:
-                cur["details"].append(detail[:200])
+                cur["details"].append(detail[:2000])
             entries.append(cur)
             continue
         pm = _PERIOD_RE.search(s)
@@ -190,13 +233,13 @@ def _split_exp_entries(lines):
                     cur["org"] = guess[:40]
             entries.append(cur)
             continue
-        if cur is not None and len(cur["details"]) < 12:
+        if cur is not None and len(cur["details"]) < 40:
             if _ROLE_RE.search(s) and not cur["role"] and len(s) <= 30:
                 cur["role"] = s[:40]
             else:
-                cur["details"].append(s[:200])
+                cur["details"].append(s[:2000])
     for e in entries:
-        e["details"] = e["details"][:12]
+        e["details"] = e["details"][:40]
     return entries
 
 
@@ -401,7 +444,13 @@ def field_values(latest: dict | None) -> dict:
     out = {}
     for k, v in (latest.get("fields") or {}).items():
         if isinstance(v, dict) and v.get("value") not in (None, "", [], {}):
-            out[k] = v["value"]
+            value = v["value"]
+            # 技能/证书一律以列表形式给出:历史脏数据里存过一整串拼接值
+            if k in ("skills", "certificates"):
+                value = normalize_skills(value)
+                if not value:
+                    continue
+            out[k] = value
     return out
 
 
@@ -460,6 +509,10 @@ def confirm_field(version_id: str, field_key: str, value, user_id: str | None = 
     entry = fields.setdefault(field_key, {"confidence": 1.0, "evidence_ref": "用户修改"})
     if isinstance(value, str) and len(value) > 4000:
         raise ValueError("字段值过长(≤4000 字符)")
+    # 技能/证书:单行输入框保存时会把数组压成字符串,这里存之前先拆回列表,
+    # 否则下一次打开又是一整串。
+    if field_key in ("skills", "certificates"):
+        value = normalize_skills(value)
     entry["value"] = value
     entry["review_status"] = "confirmed"
     entry["confidence"] = 1.0

@@ -336,8 +336,14 @@ def feedback_match(match_id: str, user_id: str, feedback: str, preferred: bool |
 
 
 def _profile_json(row) -> dict:
+    from . import profile_service
+
     d = dict(row)
-    for k in ("skills", "experience", "education", "certificates", "source_resume_ids"):
+    # 技能/经历走 profile_service 的归一:历史脏数据里技能曾被存成一整串,
+    # 不拆开的话匹配会把它当成一个技能,命中率永远是 0。
+    d["skills"] = profile_service._clean_skills(json.loads(d["skills"] or "[]"))
+    d["experience"] = profile_service._clean_experience(json.loads(d["experience"] or "[]"))
+    for k in ("education", "certificates", "source_resume_ids"):
         d[k] = json.loads(d[k] or "[]")
     d["preferences"] = json.loads(d["preferences"] or "{}")
     d["constraints"] = json.loads(d.pop("constraints_json") or "{}")

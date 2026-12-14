@@ -140,7 +140,7 @@ def tailor_draft(user_id: str, payload: dict) -> dict:
         marked = f"{prefix}{claimed}"
         sections.setdefault(section, []).append(marked)
         claims.append({"claim_text": marked, "fact_ids": [fid], "source_status": claim_status})
-    draft_text = f"# 简历草稿(目标: {job['title']})\n\n"
+    draft_text = f"# {job['title']} · 定制简历\n\n"
     for sec, lines in sections.items():
         draft_text += f"## {sec}\n" + "\n".join(f"- {l}" for l in lines) + "\n\n"
     draft_text += "> 本草稿仅基于已选事实生成;自述条目需审阅;未包含任何自动生成的业绩数字。\n"
