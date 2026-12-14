@@ -85,17 +85,22 @@ def _rule_split_resume(text: str) -> list[dict]:
     from . import resume_service
 
     parsed = resume_service.parse_resume_text(text)
-    entries = (parsed.get("fields") or {}).get("experience") or []
+    raw = (parsed.get("fields") or {}).get("experience")
+    # parse_resume_text 的每个字段是 {value, confidence, evidence_ref, review_status}
+    # 包装结构。此前直接当列表读,于是走了"字符串兜底"分支,
+    # 结果 period/org/role 全为 None(实测到的 bug)。
+    entries = raw.get("value") if isinstance(raw, dict) else raw
+    entries = entries or []
     out = []
     for e in entries:
         if isinstance(e, dict):
-            out.append({"kind": e.get("kind") or "work", "period": e.get("period"),
-                        "org": e.get("org"), "role": e.get("role"),
-                        "content": "；".join(e.get("details") or [])})
+            out.append({"kind": e.get("kind") or "work", "period": e.get("period") or None,
+                        "org": e.get("org") or None, "role": e.get("role") or None,
+                        "content": "；".join(d for d in (e.get("details") or []) if d) or None})
         else:
             out.append({"kind": "work", "period": None, "org": None, "role": None,
-                        "content": str(e)})
-    return [o for o in out if (o.get("content") or o.get("org") or "").strip()]
+                        "content": str(e) or None})
+    return [o for o in out if any((o.get("content"), o.get("org"), o.get("role")))]
 
 
 def configured() -> bool:
@@ -160,8 +165,11 @@ async def split(kind: str, text: str, *, page_title: str = "", page_url: str = "
     for i, rec in enumerate(records):
         if not isinstance(rec, dict):
             continue
+        # kind 是分类标签(work/project/education…),不是原文引文。
+        # 拿它做"是否来自原文"校验会四条全误报(实测如此)。
         ungrounded = [k for k, v in rec.items()
-                      if isinstance(v, str) and v.strip() and not _grounded(v, src)]
+                      if k not in ("kind", "_review")
+                      and isinstance(v, str) and v.strip() and not _grounded(v, src)]
         if ungrounded:
             rec["_review"] = ungrounded
             warnings.append(f"第 {i + 1} 条的 {'、'.join(ungrounded)} 未在原文中找到，请核对")
