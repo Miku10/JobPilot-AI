@@ -8,9 +8,17 @@
     ".job-summary", "article", "main",
   ];
   const TITLE_SELECTORS = [".job-banner .name", ".job-name", ".name h1", "h1", ".job-title"];
-  const COMPANY_SELECTORS = [".company-info a", ".company-name", ".sider-company .name", ".job-banner .company"];
+  // 实测:BOSS 同屏详情页的公司名不在 .company-info a 里,补多个候选
+  const COMPANY_SELECTORS = [
+    ".company-info a", ".company-info .name", ".job-banner .company-name",
+    ".company-name", ".job-detail-company .name", ".sider-company .name",
+    ".company-info", ".job-primary .company",
+  ];
   const SALARY_SELECTORS = [".job-banner .salary", ".salary", ".job-salary"];
-  const CITY_SELECTORS = [".job-banner .text", ".job-area", ".city", ".job-location"];
+  const CITY_SELECTORS = [
+    ".job-banner .location", ".job-area", ".job-primary .location",
+    ".info-location", ".job-location", ".city",
+  ];
 
   const firstText = (sels) => {
     for (const s of sels) {

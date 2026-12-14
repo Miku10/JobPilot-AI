@@ -107,11 +107,20 @@ def _guess_city(text: str) -> str | None:
 
 
 def _guess_company_from_title(page_title: str) -> str:
-    """BOSS 等站点标题形如「岗位-公司-BOSS直聘」,公司名在第二段。"""
+    """页面标题形如「岗位-公司-平台」时才取,且**必须像公司名**。
+
+    实测教训:BOSS 标题是「长沙招聘」-2026年长沙人才招聘信息 - BOSS直聘,
+    按第二段切会得到"2026年长沙人才招聘信息",被当成公司名入库(用户截图里正是这个)。
+    因此要求候选含真实公司后缀,否则宁可不填(空比错好)。
+    """
     parts = [p.strip() for p in re.split(r"[-–—_|]", page_title or "") if p.strip()]
-    if len(parts) >= 2:
-        cand = parts[1]
-        if 2 <= len(cand) <= 40 and not re.search(r"(BOSS|直聘|猎聘|智联招聘|前程无忧|鱼泡|拉勾|首页|招聘网)", cand):
+    for cand in parts[1:3]:
+        if not (2 <= len(cand) <= 40):
+            continue
+        if re.search(r"(BOSS|直聘|猎聘|智联招聘|前程无忧|鱼泡|拉勾|首页|招聘网)", cand):
+            continue
+        if re.search(r"(有限公司|股份有限公司|集团|公司|科技|信息技术|网络|银行|"
+                     r"事务所|研究院|研究所|电子|医疗|制药|能源|教育)", cand):
             return cand
     return ""
 
@@ -395,6 +404,14 @@ def capture_job(user_id: str, payload: dict) -> dict:
             city_hint = re.sub(r"(·.*|市|区.*)$", "", pf["city"].strip())
             if 2 <= len(city_hint) <= 6:
                 fields["city"] = city_hint
+
+    # 字体混淆兜底:BOSS 的薪资数字用自定义字形渲染,DOM 取到的字形可能被解析成 0
+    # (实测入库成「00-00K·00薪」)。全 0 一律按"未识别"处理 —— 错数字比空值危害大。
+    sal = fields.get("salary") or {}
+    disp = str(sal.get("display") or "")
+    if (sal.get("min") in (0, None) and sal.get("max") in (0, None)) or (
+            disp and not re.search(r"[1-9]", disp)):
+        fields["salary"] = {"min": None, "max": None, "period": "negotiable", "display": ""}
 
     # 用户在预览里改过的字段优先(解析不准时不必放弃这条数据)
     # 注:多岗位拆分放在覆盖之后,避免用户手改的标题被拆散
