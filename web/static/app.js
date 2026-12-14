@@ -1016,7 +1016,7 @@ window.resumeDetail = async function (versionId) {
       <div class="list-row">
         <div style="min-width:0">
           <strong>${esc(RESUME_FIELD_LABELS[k] || k)}</strong>
-          <div class="note">${esc(typeof v.value === "object" ? JSON.stringify(v.value) : v.value)}
+          <div class="note" style="white-space:pre-line">${esc(fieldValueText(v.value))}
             ${v.masked ? '<span class="tag gray">已遮蔽</span>' : ""} · 置信度 ${((v.confidence ?? 0) * 100).toFixed(0)}%
             ${v.review_status === "needs_review" ? '<span class="tag tag-amber">待确认</span>' : '<span class="tag tag-teal">已确认</span>'}</div>
           <div class="note">证据: ${esc(v.evidence_ref || "")}</div>
@@ -1027,12 +1027,29 @@ window.resumeDetail = async function (versionId) {
   `);
 };
 /** 修正单个解析字段:按需取明文,用应用内弹窗(不再用浏览器原生 prompt) */
+// 结构化字段(如经历条目)转人话。此前 editField 用 join(", ") 预填,
+// 对象数组变成 "[object Object], [object Object]…",用户保存后这串垃圾被写进库。
+function fieldValueText(value) {
+  if (value == null) return "";
+  if (!Array.isArray(value)) {
+    return typeof value === "object" ? JSON.stringify(value) : String(value);
+  }
+  return value.map((x) => {
+    if (x && typeof x === "object") {
+      const head = [x.org, x.role, x.period].filter(Boolean).join(" · ");
+      const body = Array.isArray(x.details) ? x.details.slice(0, 2).join("；") : (x.content || "");
+      return head || body || JSON.stringify(x);
+    }
+    return String(x);
+  }).join("\n");
+}
+
 window.editField = async function (resumeId, versionId, key) {
   const label = RESUME_FIELD_LABELS[key] || key;
   let current = "";
   try {
     const f = await api("GET", `/resumes/${resumeId}/versions/${versionId}/fields/${encodeURIComponent(key)}`);
-    current = typeof f.value === "object" ? (f.value || []).join(", ") : String(f.value ?? "");
+    current = fieldValueText(f.value);
   } catch (e) { toast(e.message); return; }
   openModal(`
     <div class="modal-head"><h3>修正「${esc(label)}」</h3><button class="modal-close" onclick="closeModal()">×</button></div>

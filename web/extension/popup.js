@@ -97,3 +97,43 @@ $("test").onclick = async () => {
 };
 
 loadCfg().then(initSite);
+
+// 旁听开关:开启后 background 才缓冲页面自己收到的岗位接口数据并批量上报
+const PLATFORM_BY_HOST = [[/zhipin\.com$/i, "boss"], [/zhaopin\.com$/i, "zhaopin"],
+                          [/yupao(jz)?\.com$/i, "yupao"]];
+
+async function refreshArm() {
+  const btn = $("arm");
+  if (!btn) return;
+  const st = await chrome.runtime.sendMessage({ type: "status" });
+  if (st && st.armed) {
+    btn.textContent = "结束旁听并入库";
+    btn.className = "primary";
+    $("armState").textContent = `旁听中（${st.platform}）· 已缓冲 ${st.buffered} 条 · 已入库 ${st.count || 0} 条`;
+  } else {
+    btn.textContent = "开始旁听本页接口（推荐）";
+    btn.className = "ghost";
+  }
+}
+
+$("arm").onclick = async () => {
+  const st = await chrome.runtime.sendMessage({ type: "status" });
+  if (st && st.armed) {
+    const r = await chrome.runtime.sendMessage({ type: "disarm" });
+    out(`<span class="ok">已结束旁听</span><div>本次上报 ${r && r.flushed || 0} 批，`
+      + `入库 ${r && r.imported || 0} 条。岗位库稍后自动刷新。</div>`);
+  } else {
+    const tab = await activeTab();
+    const host = (tab && tab.url || "").replace(/^https?:\/\//, "").split("/")[0];
+    let platform = "boss";
+    for (const [re, code] of PLATFORM_BY_HOST) if (re.test(host)) { platform = code; break; }
+    await chrome.runtime.sendMessage({ type: "arm", platform,
+                                       siteName: $("siteName").value.trim() });
+    out(`<span class="ok">已开始旁听 ${escapeHtml(host || "")}</span>`
+      + `<div>现在<strong>刷新本页或向下翻页</strong>，页面自己收到的岗位数据会被缓冲；`
+      + `点「结束旁听并入库」提交。</div>`);
+  }
+  refreshArm();
+};
+
+refreshArm();

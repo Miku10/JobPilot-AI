@@ -33,6 +33,10 @@
   </div>
 
   <button class="primary" id="go">采集当前页</button>
+  <button class="ghost" id="arm" style="width:100%;margin-top:8px">开始旁听本页接口（推荐）</button>
+  <div class="hint" id="armState">旁听只观察页面**自己收到**的岗位数据：含明文薪资、公司、城市，
+    一次可拿整页约 30 条；不发起请求、不读 Cookie。「采集当前页」只读页面文字，
+    BOSS 的薪资是字体混淆的，所以常拿不全。</div>
   <div id="out"></div>
 
   <details>
