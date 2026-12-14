@@ -1,7 +1,75 @@
 // 从当前页取"岗位详情"内容。只读可见文字,不碰 Cookie/存储。
 // 关键:BOSS/智联 常见"左侧列表 + 右侧详情"同屏,若取 document.body 会把
 // 多个列表项拼进一条岗位。这里优先锁定详情容器,再回退到整页。
-(function () {
+//
+// 调用方式:chrome.scripting.executeScript 传 args:[{ action }]
+//   action 缺省/"read"  → 读当前详情
+//   action:"open"       → 点开列表里第 N 张卡片(BOSS 列表接口不含职位描述,
+//                         描述只在点开详情后的 job/detail.json 里)
+(function (opts) {
+  opts = opts || (typeof globalThis !== "undefined" ? globalThis.__jpOpts : null) || {};
+  const action = (opts && opts.action) || "read";
+  if (action === "open") {
+    const CARD_SELECTORS = [
+      "li.job-card-box", ".job-card-box", ".job-card-wrapper", ".job-card-left",
+      ".job-list-box li", ".job-list li",
+    ];
+    let cards = [];
+    for (const sel of CARD_SELECTORS) {
+      const found = Array.from(document.querySelectorAll(sel))
+        .filter((el) => (el.innerText || "").trim().length > 10);
+      if (found.length > cards.length) cards = found;
+    }
+    const idx = Math.max(0, Number(opts.index) || 0);
+    if (!cards.length || idx >= cards.length) {
+      return { ok: false, opened: false, total: cards.length, index: idx,
+               reason: cards.length ? "index 超出范围" : "没找到岗位卡片" };
+    }
+    const card = cards[idx];
+    // 把这张卡片对应的岗位标识带回去:列表接口不含描述,后台需要知道
+    // "刚点开的这张卡片对应哪条记录"。链接里的 id 与接口 encryptJobId 不一定一致,
+    // 所以标题+公司作为兜底匹配键。
+    const link = card.querySelector('a[href*="job_detail"]');
+    const m = link && String(link.href || "").match(/job_detail\/([^.?/]+)/);
+    const label = [
+      (card.querySelector(".job-name") || {}).innerText,
+      (card.querySelector(".company-name") || {}).innerText,
+    ].map((x) => String(x || "").replace(/\s+/g, " ").trim()).filter(Boolean);
+
+    // 关键:BOSS 的卡片选中监听挂在指针/鼠标事件上,单纯 el.click() **不会切换选中**
+    // (实测:自动点开全部无效,只有用户手动点才切)。这里派发完整事件序列。
+    const target = card.querySelector(".job-card-left, .job-name, a") || card;
+    const rect = target.getBoundingClientRect
+      ? target.getBoundingClientRect()
+      : { left: 0, top: 0, width: 0, height: 0 };
+    const cx = rect.left + Math.max(2, rect.width / 2);
+    const cy = rect.top + Math.max(2, rect.height / 2);
+    const mk = (Ctor, type, extra) => {
+      try {
+        return new Ctor(type, Object.assign({
+          bubbles: true, cancelable: true, view: window,
+          clientX: cx, clientY: cy, button: 0, buttons: 1,
+        }, extra || {}));
+      } catch (e) { return null; }
+    };
+    const fire = (ev) => { if (ev) target.dispatchEvent(ev); };
+
+    card.scrollIntoView({ block: "nearest" });
+    fire(mk(PointerEvent, "pointerover", { pointerId: 1, pointerType: "mouse" }));
+    fire(mk(PointerEvent, "pointerdown", { pointerId: 1, pointerType: "mouse" }));
+    fire(mk(MouseEvent, "mousedown"));
+    fire(mk(PointerEvent, "pointerup", { pointerId: 1, pointerType: "mouse" }));
+    fire(mk(MouseEvent, "mouseup"));
+    // 阻止链接跳转:只想要 SPA 的选中行为
+    const clickEv = mk(MouseEvent, "click");
+    if (clickEv) {
+      target.addEventListener("click", (e) => { if (e.target === target) e.preventDefault(); }, { once: true });
+      target.dispatchEvent(clickEv);
+    }
+    return { ok: true, opened: true, total: cards.length, index: idx,
+             job_id: m ? m[1] : "", title: label[0] || "", company: label[1] || "" };
+  }
+
   const DETAIL_SELECTORS = [
     ".job-detail-box", ".job-detail", ".detail-content", "#job-detail",
     ".job-sec", ".position-detail", ".job-description", ".job-intro-container",
@@ -87,6 +155,19 @@
   };
 
   const description = pickDescription();
+
+  if (action === "check") {
+    // 校验上一次点开是否真的切换了选中项。不校验就会"静默失败":
+    // 看起来在补描述,实际一条都没换(实测 el.click() 就是这样)。
+    const active = document.querySelector(
+      ".job-card-box.active, .job-card-box.selected, .job-card-wrapper.active");
+    return {
+      ok: true,
+      detailTitle: firstText(TITLE_SELECTORS),
+      detailDescLen: description.length,
+      activeTitle: active ? String(active.innerText || "").replace(/\s+/g, " ").trim().slice(0, 60) : "",
+    };
+  }
   const scopedText = (scoped ? detail.innerText : (document.body ? document.body.innerText : "")) || "";
   // 描述落在锁定容器之外时,把它并回正文,后端才能解析到职责/要求
   const text = (description && scopedText.indexOf(description.slice(0, 40)) < 0)

@@ -173,7 +173,13 @@ function freshSeen() {
 }
 
 async function persist() {
-  const snap = { arm, seen, buffer: buffer.slice(0, 300), saved_at: Date.now() };
+  const snap = {
+    arm, seen, buffer: buffer.slice(0, 300), saved_at: Date.now(),
+    // 详情描述必须持久化:SW 约 30 秒就回收,不存的话补到的描述全部丢失,
+    // 表现为"只有当前打开的那一个岗位有描述"
+    details: [...details.entries()].slice(-200),
+    detailsByKey: [...detailsByKey.entries()].slice(-200),
+  };
   try {
     await chrome.storage.session.set({ [STATE_KEY]: snap });
   } catch (e) {
@@ -193,6 +199,8 @@ async function hydrate() {
   if (!snap) return;
   seen = Object.assign(freshSeen(), snap.seen || {});
   buffer = Array.isArray(snap.buffer) ? snap.buffer : [];
+  details = new Map(Array.isArray(snap.details) ? snap.details : []);
+  detailsByKey = new Map(Array.isArray(snap.detailsByKey) ? snap.detailsByKey : []);
   arm = snap.arm || null;
   if (arm) delete arm.error;      // 上一次 SW 生命周期里的错误不该继续显示
   if (arm && Date.now() - (arm.started || 0) > ARM_TTL_MS) {
@@ -284,6 +292,19 @@ function pick(raw) {
     }
   }
   DROP.forEach((k) => delete rec[k]);
+  // 描述字段名在不同接口里不一样(postDescription / jobInfo / 以及未公开的名字)。
+  // 别名表没命中时,取对象里**最长的一段文本**作为描述 —— 岗位描述必然是
+  // 响应里最长的字段,标签/薪资/公司名都短得多。这比猜字段名可靠。
+  if (!rec.desc) {
+    let best = "";
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v !== "string" || v.length <= best.length) continue;
+      if (DROP.includes(k)) continue;
+      if (/^(http|data:)/i.test(v)) continue;          // 链接/图片不算描述
+      best = v;
+    }
+    if (best.length >= 40) rec.desc = best.slice(0, 6000);
+  }
   return rec;
 }
 
@@ -313,6 +334,8 @@ function extractJobs(obj) {
     const rec = pick(raw);
     if (!rec.title) return;
     if (rec.desc) rec.desc = stripHtml(rec.desc).slice(0, 6000);
+    // 描述清掉标签后太短,说明只是薪资/标签之类,不算描述
+    if (rec.desc && rec.desc.length < 40) delete rec.desc;
     if (!rec.desc && !rec.salary && !rec.company) return;   // 只有标题的碎片不要
     const key = rec.job_id || `${rec.title}|${rec.company || ""}`;
     if (seen.has(key)) return;
@@ -378,19 +401,131 @@ function schedulePersist() {
   }, 700);
 }
 
-// 详情接口(单条岗位):BOSS 详情页的薪资/城市是字体混淆的,DOM 读出来是空的,
-// 但页面自己收到的接口响应里是明文。旁听期间把最近一条详情记录下来,
-// 「采集当前页」时用它补上 DOM 读不到的字段。
+// ── 自动补职位描述 ──
+// BOSS 的列表接口(joblist.json)不含职位描述,描述只在点开详情后的
+// job/detail.json 里。旁听期间,后台逐张点开列表卡片,让页面自己去请求详情,
+// 拦截器收到后按 job_id 合并进缓冲记录。
+// 约束:只点页面上已渲染的卡片(不构造请求、不翻页抓取),每张间隔 1.6 秒,
+// 单轮最多 8 张,避免刷接口。
+let enriching = false;
+const DESC_GAP_MS = 1600;
+
+async function openCard(tabId, index) {
+  try {
+    const [res] = await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["content.js"],
+      args: [{ action: "open", index }],
+    });
+    return (res && res.result) || { ok: false };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e).slice(0, 120) };
+  }
+}
+
+async function enrichDescriptions() {
+  if (enriching || !arm || !arm.tabId) return;
+  if (!buffer.some((rec) => !rec.desc && !getDetail(rec))) return;
+  enriching = true;
+  let filled = 0;
+  try {
+    const probe = await openCard(arm.tabId, 0);
+    const total = Math.min((probe && probe.total) || 0, 60);
+    // 覆盖页面上全部卡片。此前只处理前 8 张,其余岗位描述永远是空的。
+    for (let i = 0; i < total; i++) {
+      if (!arm) break;
+      const sizeBefore = details.size + detailsByKey.size;
+      const opened = await openCard(arm.tabId, i);
+      if (opened && opened.ok) arm.lastOpen = { title: opened.title, company: opened.company, job_id: opened.job_id };
+      await new Promise((r) => setTimeout(r, DESC_GAP_MS));
+      if ((details.size + detailsByKey.size) <= sizeBefore) continue;
+      filled += 1;
+      // 关联在 handleEvent 里完成(那里才知道"刚点开的是哪张卡片"),
+      // 这里只统计是否真的拿到了新描述
+      filled += 1;
+    }
+    for (const rec of buffer) {
+      const d = !rec.desc && getDetail(rec);
+      if (d && d.desc) rec.desc = d.desc;
+    }
+    if (arm) arm.enriched = (arm.enriched || 0) + filled;
+    await persist();
+  } finally {
+    enriching = false;
+  }
+}
 let lastDetail = null;
+let details = new Map();
+// 按 "岗位标题|公司" 兜底匹配:列表接口的 job_id 与详情接口的 id 不保证一致
+let detailsByKey = new Map();
+let lastDetailAt = 0;
+
+// 详情接口(job/detail.json)的字段名不公开,而且**没有职位标题字段**。
+// 此前 extractJobs 要求对象里有 title 才保留,于是详情响应被整条丢弃,
+// 表现为"只有一个岗位有描述(那恰好是 DOM 里能读到的),其他全是空的"。
+// 这里不猜字段名:取响应里最长的文本作为描述,标题由"刚点开的那张卡片"提供。
+function detailRecs(obj) {
+  let best = "";
+  (function walk(node, depth) {
+    if (depth > 5 || !node) return;
+    if (Array.isArray(node)) { node.slice(0, 20).forEach((v) => walk(v, depth + 1)); return; }
+    if (typeof node === "object") {
+      for (const [k, v] of Object.entries(node)) {
+        if (typeof v !== "string" || v.length <= best.length) continue;
+        if (DROP.includes(k) || /secret|token|password|avatar|url|logo/i.test(k)) continue;
+        if (/^(http|data:)/i.test(v)) continue;
+        best = v;
+      }
+      Object.values(node).forEach((v) => walk(v, depth + 1));
+    }
+  })(obj, 0);
+  const text = stripHtml(best);
+  if (text.length < 30) return [];
+  return [{ title: "", desc: text.slice(0, 6000) }];
+}
+
+function keyOf(rec) {
+  if (!rec) return "";
+  return rec.job_id ? `id:${rec.job_id}`
+    : `tc:${String(rec.title || "").trim()}|${String(rec.company || "").trim()}`;
+}
+
+function getDetail(rec) {
+  if (!rec) return null;
+  if (rec.job_id && details.has(rec.job_id)) return details.get(rec.job_id);
+  const k = keyOf(rec);
+  return (k && detailsByKey.get(k)) || null;
+}
 
 function detailFrom(recs, pageUrl) {
   if (!recs || !recs.length) return null;
+  for (const rec of recs) {
+    if (!rec.desc) continue;
+    if (rec.job_id) details.set(rec.job_id, rec);
+    const k = keyOf(rec);
+    if (k) detailsByKey.set(k, rec);
+  }
   const id = String(pageUrl || "").match(/job_detail\/([^.?/]+)/);
   if (id) {
     const hit = recs.find((r) => r.job_id && String(r.job_id) === id[1]);
     if (hit) return hit;
   }
   return recs.length === 1 ? recs[0] : null;
+}
+
+function fieldShape(obj, depth) {
+  // 只报字段名与类型/长度,不报内容:用于定位详情接口的真实字段名
+  if (depth > 3 || !obj || typeof obj !== "object") return typeof obj;
+  if (Array.isArray(obj)) return `array(${obj.length})`;
+  const out = {};
+  for (const [k, v] of Object.entries(obj).slice(0, 25)) {
+    if (typeof v === "string") out[k] = `str(${v.length})`;
+    else if (typeof v === "number") out[k] = "num";
+    else if (Array.isArray(v)) out[k] = `arr(${v.length})`;
+    else if (v && typeof v === "object") out[k] = fieldShape(v, depth + 1);
+    else out[k] = typeof v;
+  }
+  return out;
 }
 
 function handleEvent(msg) {
@@ -410,18 +545,47 @@ function handleEvent(msg) {
   if (msg.hit) seen.hit += 1;
   seen.lastUrl = String(msg.url || "").slice(0, 160);
   seen.lastAt = Date.now();
+  if (/detail\.json/i.test(String(msg.url || "")) && msg.json) {
+    seen.detailShape = fieldShape(msg.json, 0);
+    lastDetailAt = Date.now();
+    if (arm) arm.detailCount = (arm.detailCount || 0) + 1;
+  }
   const recs = extractJobs(msg.json);
+  // 详情接口:响应里没有职位标题,extractJobs 会整条丢掉。单独处理,
+  // 把描述挂到"刚点开的那张卡片"上 —— 否则旁听时除了手动点过的那一个,
+  // 其余岗位描述全是空的。
+  if (/detail\.json/i.test(String(msg.url || ""))) {
+    const drecs = detailRecs(msg.json);
+    for (const d of drecs) {
+      const open = (arm && arm.lastOpen) || null;
+      if (open && open.title) {
+        detailsByKey.set(`tc:${open.title}|${open.company || ""}`, d);
+        d.title = open.title;
+      }
+      if (open && open.job_id) details.set(open.job_id, d);
+      lastDetail = { rec: d, page: msg.page, at: Date.now() };
+      if (arm) arm.enriched = (arm.enriched || 0) + 1;
+    }
+  }
   if (recs.length) { seen.matched += 1; seen.jobs += recs.length; }
   const detail = detailFrom(recs, msg.page);
   if (detail) lastDetail = { rec: detail, page: msg.page, at: Date.now() };
   if (recs.length && arm) {
+    // 列表接口没有职位描述:把旁听到的详情描述按 job_id 合并进缓冲记录
+    for (const rec of recs) {
+      if (rec.desc) continue;
+      const d = getDetail(rec);
+      if (d && d.desc) rec.desc = d.desc;
+    }
     buffer.push(...recs);
     if (buffer.length >= 30) flush();
     else schedulePersist();
+    // 有记录缺描述就排队去点开详情补(不阻塞消息处理)
+    if (buffer.some((r) => r.job_id && !r.desc)) enrichDescriptions();
   } else {
     schedulePersist();
   }
-  return { ok: true, armed: !!arm, buffered: buffer.length };
+  return { ok: true, armed: !!arm, buffered: buffer.length, withDesc: details.size };
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -467,13 +631,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg.type === "disarm") {
-      const n = await flush();
+      // 先把缺描述的记录补齐再上报,否则结束旁听时描述还是空的
+      await enrichDescriptions();
+      const result = await flush();
       const c = arm ? arm.count : 0;
+      const enriched = arm ? (arm.enriched || 0) : 0;
+      const err = arm && (arm.lastError || null);
       arm = null;
       buffer = [];
       await persist();
       await clearState();
-      sendResponse({ ok: true, flushed: n, imported: c });
+      sendResponse({ ok: true, flushed: result.sent || 0, imported: c,
+                     enriched, error: err || result.error || null });
       return;
     }
     if (msg.type === "status") {

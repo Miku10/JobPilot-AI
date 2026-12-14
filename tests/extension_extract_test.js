@@ -150,6 +150,48 @@ function main() {
   const dup = sb.extractJobs({ a: LIST_PAYLOAD.zpData.jobList, b: [LIST_PAYLOAD.zpData.jobList[0]] });
   check("同一岗位重复出现只留一条", dup.length === 2, `实际 ${dup.length}`);
 
+  // 详情接口用了**未公开的字段名**:别名表里没有,但描述是对象里最长的文本。
+  // 这是实测到的情况 —— 猜字段名会漏,取最长文本不会。
+  const unknownField = sb.extractJobs({
+    zpData: {
+      jobCard: {
+        encryptJobId: "job-xyz",
+        jobName: "交付工程师",
+        brandName: "某公司",
+        salaryDesc: "20-30K",
+        someNewFieldName: "岗位职责：1、负责客户现场的方案落地与问题排查，输出复盘文档；2、协同研发完成迭代交付。",
+        brandLogo: "https://img.example.com/logo.png",
+      },
+    },
+  });
+  check("未知字段名的描述也被提取", unknownField.length === 1 && (unknownField[0].desc || "").includes("方案落地"),
+    JSON.stringify(unknownField[0] && String(unknownField[0].desc).slice(0, 40)));
+  check("图片链接不被当成描述", unknownField.length === 1 && !/logo\.png/.test(unknownField[0].desc || ""),
+    String(unknownField[0] && unknownField[0].desc));
+
+  // 真实形态:BOSS 的 job/detail.json 响应里**没有职位标题字段**,
+  // 此前 extractJobs 要求有 title,于是详情响应被整条丢弃 -> 描述永远补不上
+  const noTitle = sb.extractJobs({
+    zpData: {
+      jobDetail: {
+        encryptJobId: "job-notitle",
+        salaryDesc: "10-13K",
+        someUnpublishedFieldName: "岗位定位：让AI从玩具变成工具。你负责把集团散落的AI Demo变成能跑的产品。",
+      },
+    },
+  });
+  check("无标题字段的详情响应被 extractJobs 丢弃(已知限制)",
+    noTitle.length === 0, JSON.stringify(noTitle));
+  const LONG_DESC = "岗位定位：让AI从玩具变成工具。你负责把集团散落的AI Demo，变成真正能跑在业务里的产品，"
+    + "让巡店、教练评分、营养配餐这些环节不再靠人肉盯，而是由系统自动完成并留下可追溯的判断依据。";
+  check("detailRecs 不要求标题也能取到描述", (() => {
+    const got = sb.detailRecs({ zpData: { jobDetail: { someUnpublishedFieldName: LONG_DESC } } });
+    return got.length === 1 && got[0].desc.includes("让AI从玩具变成工具");
+  })(), JSON.stringify(sb.detailRecs && sb.detailRecs({
+    zpData: { jobDetail: { someUnpublishedFieldName: LONG_DESC } },
+  }).map((x) => String(x.desc).slice(0, 30))));
+  check("detailRecs 忽略过短的文本", sb.detailRecs({ zpData: { a: "太短" } }).length === 0);
+
   console.log(`\n${passed} passed, ${failures.length} failed`);
   if (failures.length) {
     console.log("失败项:");

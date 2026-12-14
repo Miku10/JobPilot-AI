@@ -139,6 +139,10 @@ async function refreshArm() {
     } else {
       line += `<br>最近命中:${escapeHtml(s.lastUrl || "")}`;
     }
+    if (s.detailShape) {
+      line += `<details><summary>详情接口字段(诊断)</summary>`
+        + `<pre style="white-space:pre-wrap;font-size:10px">${escapeHtml(JSON.stringify(s.detailShape, null, 1))}</pre></details>`;
+    }
     $("armState").innerHTML = line;
   } else {
     btn.textContent = "开始旁听本页接口（推荐）";
@@ -150,8 +154,13 @@ $("arm").onclick = async () => {
   const st = await chrome.runtime.sendMessage({ type: "status" });
   if (st && st.armed) {
     const r = await chrome.runtime.sendMessage({ type: "disarm" });
-    out(`<span class="ok">已结束旁听</span><div>本次上报 ${r && r.flushed || 0} 批，`
-      + `入库 ${r && r.imported || 0} 条。岗位库稍后自动刷新。</div>`);
+    const err = r && r.error
+      ? `<div style="color:#b3261e">上报未成功:${escapeHtml(r.error)}</div>` : "";
+    const noDesc = r && r.flushed > 0 && !r.enriched
+      ? `<div style="color:#b3261e">自动点开卡片没有生效(详情响应 0 次),这批记录可能仍缺职位描述。`
+        + `请在页面上手动点开几个岗位再结束旁听。</div>` : "";
+    out(`<span class="ok">已结束旁听</span><div>本次上报 ${r && r.flushed || 0} 批,`
+      + `入库 ${r && r.imported || 0} 条,补到描述 ${r && r.enriched || 0} 条。岗位库稍后自动刷新。</div>${noDesc}${err}`);
   } else {
     const tab = await activeTab();
     const host = (tab && tab.url || "").replace(/^https?:\/\//, "").split("/")[0];

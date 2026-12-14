@@ -104,16 +104,23 @@ def _find_lists(node, list_keys: tuple, depth: int = 0):
 
 
 def normalize(platform: str, raw: dict) -> dict | None:
-    """把接口记录映射为岗位字段;丢弃任何凭证/联系方式类内容。"""
+    """把接口记录映射为岗位字段;丢弃任何凭证/联系方式类内容。
+
+    插件上报的记录**已经归一化**(字段名就是 desc/salary/company…),
+    而这里此前只认原始字段名(postDescription/salaryDesc…),于是插件提取到的
+    描述在入库时被丢掉 —— 实测:插件侧 desc 有完整职责,库里 description_text 为空。
+    所以先认归一化字段名,再回退到原始别名。
+    """
     cfg = PLATFORMS[platform]
     rec = {}
     for field, aliases in _FIELD_ALIASES.items():
-        val = _pick(raw, aliases)
+        val = _pick(raw, (field,) + tuple(aliases))
         if val is None:
             continue
         if isinstance(val, (list, tuple)):
             val = "、".join(str(v) for v in val if v)[:300]
-        rec[field] = str(val)[:600] if not isinstance(val, bool) else val
+        rec[field] = str(val)[:6000] if field == "desc" else (
+            str(val)[:600] if not isinstance(val, bool) else val)
     if not rec.get("title"):
         return None
     rec["source"] = cfg["label"]

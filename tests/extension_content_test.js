@@ -70,10 +70,14 @@ function build(spec, parent) {
     children: [],
     parent,
     _own: spec.text || "",
+    _ls: {},
   };
   (spec.kids || []).forEach((k) => el.children.push(build(k, el)));
   // content.js 读的是 el.innerText:这里按"自身文本 + 后代文本"拼出来
   Object.defineProperty(el, "innerText", { get: () => innerText(el), enumerable: true });
+  // open 分支会在卡片内部找可点击元素
+  el.querySelector = (s) => queryAll(el, s)[0] || null;
+  el.querySelectorAll = (s) => queryAll(el, s);
   return el;
 }
 
@@ -121,20 +125,41 @@ function queryAll(root, sel) {
   return out;
 }
 
-function makeSandbox(page, url) {
+function makeSandbox(page, url, opts) {
   const root = build(page, null);
   const u = new URL(url);
+  const clicked = [];
+  const events = [];
+  (function mark(el) {
+    el.click = () => clicked.push({ el, kind: "click()" });
+    el.scrollIntoView = () => {};
+    el.getBoundingClientRect = () => ({ left: 10, top: 20, width: 200, height: 80, right: 210, bottom: 100 });
+    el.addEventListener = (type, fn) => { (el._ls[type] = el._ls[type] || []).push(fn); };
+    el.dispatchEvent = (ev) => {
+      events.push({ tag: el.tag, cls: el.cls.join(" "), type: ev && ev.type });
+      return true;
+    };
+    el.children.forEach(mark);
+  })(root);
   const document = {
     title: "AI原生管培 - 某公司 - BOSS直聘",
     body: root,
     querySelector: (s) => queryAll(root, s)[0] || null,
     querySelectorAll: (s) => queryAll(root, s),
   };
-  const sandbox = { document, location: { href: u.href, hostname: u.hostname }, console, URL };
+  class FakeEvent {
+    constructor(type, init) { this.type = type; Object.assign(this, init || {}); }
+  }
+  const sandbox = {
+    document, location: { href: u.href, hostname: u.hostname }, console, URL,
+    PointerEvent: FakeEvent, MouseEvent: FakeEvent,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.__jpOpts = opts || {};
   vm.createContext(sandbox);
-  // content.js 是一个 IIFE,其完成值就是返回的对象
   const result = vm.runInContext(fs.readFileSync(SRC, "utf8"), sandbox, { filename: SRC });
-  return result;
+  return { result, clicked, events };
 }
 
 let passed = 0;
@@ -151,7 +176,7 @@ function check(name, cond, extra) {
 }
 
 function main() {
-  const r = makeSandbox(PAGE, "https://www.zhipin.com/job_detail/abc123.html");
+  const r = makeSandbox(PAGE, "https://www.zhipin.com/job_detail/abc123.html").result;
 
   check("content.js 正常返回结果", r && r.ok === true, JSON.stringify(r && Object.keys(r)));
   console.log(`       锁定容器=${r.scoped ? "是" : "否"} 容器字数=${r.scopeLen} 描述字数=${r.descLen}`);
@@ -171,7 +196,7 @@ function main() {
   const bare = makeSandbox({
     tag: "div",
     kids: [{ tag: "div", cls: "job-list-box", kids: listCards }],
-  }, "https://www.zhipin.com/web/geek/jobs");
+  }, "https://www.zhipin.com/web/geek/jobs").result;
   check("无描述页面返回 0 字而不是乱抓", (bare.descLen || 0) === 0, String(bare.descLen));
 
   // 复现用户实际遇到的形态:"左列表 + 右详情"同屏,
@@ -189,12 +214,36 @@ function main() {
       ] },
     ],
   };
-  const split = makeSandbox(SPLIT, "https://www.zhipin.com/web/geek/job?query=ai");
+  const split = makeSandbox(SPLIT, "https://www.zhipin.com/web/geek/job?query=ai").result;
   console.log(`       同屏场景: 锁定容器字数=${split.scopeLen} 描述字数=${split.descLen}`);
   check("同屏页面:锁定的是列表面板(复现前提)", (split.scopeLen || 0) > 500, String(split.scopeLen));
   check("同屏页面:描述仍然取到", (split.descLen || 0) > 100, `descLen=${split.descLen}`);
   check("同屏页面:描述进了正文",
     (split.text || "").includes("业务需求洞察与转化"), `text 长度=${(split.text || "").length}`);
+
+  // 点开卡片:BOSS 列表接口不含职位描述,插件需要逐张点开让页面自己请求详情
+  const opened = makeSandbox(SPLIT, "https://www.zhipin.com/web/geek/job?query=ai",
+                             { action: "open", index: 2 });
+  check("点开第 3 张卡片", opened.result && opened.result.opened === true, JSON.stringify(opened.result));
+  check("返回卡片总数", opened.result && opened.result.total === 12, String(opened.result && opened.result.total));
+  const types = opened.events.map((e) => e.type);
+  check("派发完整鼠标事件序列(而非只调 click)",
+    ["pointerdown", "mousedown", "mouseup", "click"].every((t) => types.includes(t)), types.join(","));
+  check("带回了卡片标题用于对号", !!(opened.result && opened.result.title),
+    JSON.stringify(opened.result && { t: opened.result.title, c: opened.result.company }));
+
+  const chk = makeSandbox(SPLIT, "https://www.zhipin.com/web/geek/job?query=ai",
+                         { action: "check" }).result;
+  check("check 动作返回当前详情标题", !!(chk && chk.detailTitle), JSON.stringify(chk));
+  check("check 动作报告描述字数", chk && typeof chk.detailDescLen === "number", JSON.stringify(chk));
+
+  const beyond = makeSandbox(SPLIT, "https://www.zhipin.com/web/geek/job?query=ai",
+                             { action: "open", index: 99 }).result;
+  check("超出范围不点击", beyond && beyond.opened === false, JSON.stringify(beyond));
+
+  const none = makeSandbox({ tag: "div", kids: [{ tag: "p", text: "空页面" }] },
+                           "https://www.zhipin.com/web/geek/jobs", { action: "open", index: 0 }).result;
+  check("没有卡片时明确返回原因", none && none.opened === false && none.total === 0, JSON.stringify(none));
 
   console.log(`\n${passed} passed, ${failures.length} failed`);
   if (failures.length) {
