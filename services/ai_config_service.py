@@ -28,9 +28,20 @@ def _machine_key() -> bytes:
     return _MACHINE_KEY
 
 
+def _keystream(n: int) -> bytes:
+    """把 32 字节机器密钥延展到 n 字节。
+
+    实测缺陷:此前用 zip(data, _machine_key()),zip 在短的一侧就停,
+    于是**超过 32 字符的 API Key 会被截断存库**,读出来是 32 字符的假 Key,
+    平台返回 401「无效的令牌」(curl 同一 Key 却正常 —— 用户实测到的现象)。
+    """
+    k = _machine_key()
+    return (k * (n // len(k) + 1))[:n]
+
+
 def _mask_store(key_plain: str) -> str:
     data = key_plain.encode("utf-8")
-    enc = bytes(b ^ k for b, k in zip(data, _machine_key()))
+    enc = bytes(b ^ k for b, k in zip(data, _keystream(len(data))))
     return base64.b64encode(enc).decode("ascii")
 
 
@@ -39,7 +50,7 @@ def _mask_load(stored: str | None) -> str | None:
         return None
     try:
         enc = base64.b64decode(stored)
-        return bytes(b ^ k for b, k in zip(enc, _machine_key())).decode("utf-8")
+        return bytes(b ^ k for b, k in zip(enc, _keystream(len(enc)))).decode("utf-8")
     except Exception:
         return None
 
