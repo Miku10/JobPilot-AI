@@ -841,6 +841,47 @@ async def api_capture_api(request: Request):
                                    "平台侧第三方工具许可待确认,仅用于个人求职辅助,不再分发"}
 
 
+
+@app.post("/api/v1/split")
+async def api_split(request: Request):
+    """把文本切成结构化条目(岗位或简历经历)。
+
+    返回 engine 标明本次结果由谁产生:ai 或 rule。未配 Key 时走 rule 并如实标注,
+    绝不把规则结果冒充 AI 结果(用户明确要求)。
+    本端点只返回预览候选,**不写库**;入库由用户确认后走 /capture 或 /resume。
+    """
+    from .services import split_service
+
+    uid = user_id_from_request(request)
+    try:
+        payload = json.loads((await request.body()).decode("utf-8", "replace") or "{}")
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+    except (ValueError, UnicodeDecodeError) as e:
+        return _err(400, "BAD_JSON", str(e))
+
+    kind = str(payload.get("kind") or "jobs").strip().lower()[:20]
+    if kind not in ("jobs", "resume"):
+        return _err(400, "BAD_PARAM", "kind 必须是 jobs 或 resume")
+    text = str(payload.get("text") or "")
+    if len(text) > 40000:
+        return _err(400, "BAD_PARAM", "文本过长(上限 40000 字符)")
+
+    try:
+        result = await split_service.split(
+            kind, text,
+            page_title=str(payload.get("page_title") or "")[:200],
+            page_url=str(payload.get("page_url") or "")[:500])
+    except Exception as e:
+        log.exception("分割失败")
+        return _err(500, "SPLIT_FAILED", f"分割失败：{type(e).__name__}")
+
+    audit.log_action(uid, "split.preview", "text", kind,
+                     detail=f"engine={result['engine']} records={len(result['records'])}",
+                     actor="user")
+    return {"ok": True, "kind": kind, **result}
+
+
 @app.get("/api/v1/extension/download")
 def extension_download():
     """打包浏览器插件供下载(加载已解压的扩展程序即可用)。"""
