@@ -217,6 +217,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     arm = { platform: msg.platform || "boss", siteName: msg.siteName || "",
             started: Date.now(), count: 0 };
     buffer = [];
+    seen = { total: 0, matched: 0, jobs: 0, lastUrl: "", lastAt: 0 };
+    // 实测:manifest 里 content_scripts 的 world:"MAIN" 在用户环境未生效
+    // (弹窗显示"拦截器共送来 0 个响应",而 BOSS 加载时必然调用 joblist.json)。
+    // 改为运行时动态注册,并强制重载当前标签页 —— 保证钩子早于页面发请求。
+    (async () => {
+      const JOB_MATCHES = ["https://www.zhipin.com/*", "https://*.zhipin.com/*",
+                           "https://www.zhaopin.com/*", "https://*.zhaopin.com/*",
+                           "https://*.yupao.com/*", "https://*.yupaojz.com/*"];
+      try {
+        await chrome.scripting.unregisterContentScripts({ ids: ["jp-interceptor", "jp-relay"] })
+          .catch(() => {});
+        await chrome.scripting.registerContentScripts([
+          { id: "jp-interceptor", matches: JOB_MATCHES, js: ["interceptor.js"],
+            runAt: "document_start", world: "MAIN", allFrames: false },
+          { id: "jp-relay", matches: JOB_MATCHES, js: ["relay.js"],
+            runAt: "document_start", world: "ISOLATED", allFrames: false },
+        ]);
+        if (msg.tabId) {
+          await chrome.tabs.reload(msg.tabId, { bypassCache: true });
+        }
+      } catch (e) {
+        // 注册失败必须让用户看见,否则又是"静默 0 条"
+        arm.error = String(e && e.message || e);
+      }
+    })();
     sendResponse({ ok: true });
     return true;
   }
@@ -227,6 +252,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === "status") {
     sendResponse({ ok: true, armed: !!arm, buffered: buffer.length, seen,
+                   error: arm && arm.error,
                    platform: arm && arm.platform, siteName: arm && arm.siteName,
                    count: arm ? arm.count : 0 });
     return true;

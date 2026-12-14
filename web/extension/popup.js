@@ -112,6 +112,7 @@ async function refreshArm() {
     btn.className = "primary";
     $("armState").innerHTML = `旁听中（${st.platform}）· 已缓冲 ${st.buffered} 条 · 已入库 ${st.count || 0} 条`
       + `<br>拦截器共送来 <b>${s.total || 0}</b> 个响应，其中含岗位数据 <b>${s.matched || 0}</b> 个（${s.jobs || 0} 条）`
+      + ((st && st.error) ? `<br><b style="color:#b3261e">注册失败：${escapeHtml(st.error)}</b>` : "")
       + ((s.total || 0) === 0
           ? `<br><b>一个响应都没收到</b>：说明拦截器没装上或本页没发请求。`
             + `请确认已在 chrome://extensions 里点过插件的刷新↻，然后<strong>刷新这个岗位页</strong>再看。`
@@ -133,11 +134,11 @@ $("arm").onclick = async () => {
     const host = (tab && tab.url || "").replace(/^https?:\/\//, "").split("/")[0];
     let platform = "boss";
     for (const [re, code] of PLATFORM_BY_HOST) if (re.test(host)) { platform = code; break; }
-    await chrome.runtime.sendMessage({ type: "arm", platform,
+    await chrome.runtime.sendMessage({ type: "arm", platform, tabId: tab && tab.id,
                                        siteName: $("siteName").value.trim() });
-    out(`<span class="ok">已开始旁听 ${escapeHtml(host || "")}</span>`
-      + `<div>现在<strong>刷新本页或向下翻页</strong>，页面自己收到的岗位数据会被缓冲；`
-      + `点「结束旁听并入库」提交。</div>`);
+    out(`<span class="ok">已开始旁听，正在重载页面以装上钩子</span>`
+      + `<div>页面刷新后请<strong>等列表加载完</strong>，再点插件查看计数；`
+      + `需要时向下翻页，每页都会被动收集。</div>`);
   }
   refreshArm();
 };
