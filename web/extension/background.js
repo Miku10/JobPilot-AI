@@ -113,6 +113,10 @@ async function capture(tabId, siteNameOverride) {
 // 不构造请求、不改请求头、不读 Cookie。数据是服务端返回给该页面并正在展示的。
 let arm = null;
 let buffer = [];
+// 诊断:无论是否在旁听期,都统计拦截器实际送来了多少个响应。
+// 此前未旁听时直接 ignored 丢弃且不留痕,导致"缓冲 0 条"无法区分
+// 是页面没发请求、还是拦截器压根没装上。
+let seen = { total: 0, matched: 0, jobs: 0, lastUrl: "", lastAt: 0 };
 
 const ALIASES = {
   job_id: ["encryptJobId", "jobId", "id", "positionId"],
@@ -196,8 +200,12 @@ async function flush() {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
   if (msg.type === "api_payload") {
-    if (!arm) { sendResponse({ ok: true, ignored: true }); return; }
+    seen.total += 1;
+    seen.lastUrl = String(msg.url || "").slice(0, 160);
+    seen.lastAt = Date.now();
     const recs = extractJobs(msg.json);
+    if (recs.length) { seen.matched += 1; seen.jobs += recs.length; }
+    if (!arm) { sendResponse({ ok: true, ignored: true, seen: seen.total }); return; }
     if (recs.length) {
       buffer.push(...recs);
       if (buffer.length >= 30) flush();
@@ -218,8 +226,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.type === "status") {
-    sendResponse({ ok: true, armed: !!arm, buffered: buffer.length,
-                   platform: arm && arm.platform, siteName: arm && arm.siteName });
+    sendResponse({ ok: true, armed: !!arm, buffered: buffer.length, seen,
+                   platform: arm && arm.platform, siteName: arm && arm.siteName,
+                   count: arm ? arm.count : 0 });
     return true;
   }
 });

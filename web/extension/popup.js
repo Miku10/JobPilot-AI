@@ -106,10 +106,16 @@ async function refreshArm() {
   const btn = $("arm");
   if (!btn) return;
   const st = await chrome.runtime.sendMessage({ type: "status" });
+  const s = st && st.seen || {};
   if (st && st.armed) {
     btn.textContent = "结束旁听并入库";
     btn.className = "primary";
-    $("armState").textContent = `旁听中（${st.platform}）· 已缓冲 ${st.buffered} 条 · 已入库 ${st.count || 0} 条`;
+    $("armState").innerHTML = `旁听中（${st.platform}）· 已缓冲 ${st.buffered} 条 · 已入库 ${st.count || 0} 条`
+      + `<br>拦截器共送来 <b>${s.total || 0}</b> 个响应，其中含岗位数据 <b>${s.matched || 0}</b> 个（${s.jobs || 0} 条）`
+      + ((s.total || 0) === 0
+          ? `<br><b>一个响应都没收到</b>：说明拦截器没装上或本页没发请求。`
+            + `请确认已在 chrome://extensions 里点过插件的刷新↻，然后<strong>刷新这个岗位页</strong>再看。`
+          : `<br>最近命中：${escapeHtml(s.lastUrl || "")}`);
   } else {
     btn.textContent = "开始旁听本页接口（推荐）";
     btn.className = "ghost";
