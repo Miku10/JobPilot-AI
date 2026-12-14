@@ -51,10 +51,15 @@ def import_skills_from_resume(user_id: str, resume_version_id: str | None = None
                      latest["version_id"],
                      detail=f"created={len(created)} skipped={len(skipped)} unmatched={len(unmatched)}",
                      actor="user")
+    note = "技能已从简历自动导入(状态为用户自述);补充材料并经你确认后才算已验证。"
+    if unmatched:
+        # 分隔符与条数上限都要有:此前实测提示会连成一串
+        # "词典未收录:AgentDockerFastAPIGitKubernetes…",完全没法读。
+        shown = "、".join(unmatched[:6])
+        more = f" 等 {len(unmatched)} 项" if len(unmatched) > 6 else ""
+        note += f" 词典未收录:{shown}{more}(可在「我的竞争力」手动添加)"
     return {"created": created, "skipped": skipped, "unmatched": unmatched,
-            "source": _source_of(latest),
-            "note": ("技能已从简历自动导入(状态为用户自述);补充材料并经你确认后才算已验证。"
-                     + (f" 词典未收录:{', '.join(unmatched)}" if unmatched else ""))}
+            "source": _source_of(latest), "note": note}
 
 
 # ------------------------------------------------------------------ 事实

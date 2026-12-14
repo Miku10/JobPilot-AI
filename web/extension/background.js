@@ -111,16 +111,65 @@ async function capture(tabId, siteNameOverride) {
 
 // ── 采集会话:用户点「开始旁听」后,才缓冲页面**自己收到**的岗位接口数据 ──
 // 不构造请求、不改请求头、不读 Cookie。数据是服务端返回给该页面并正在展示的。
+//
+// 关键(MV3 生命周期,参考 JobCopilot 的做法):Service Worker 在约 30s 空闲后
+// 会被 Chrome 回收,模块级变量随之清零。此前 arm/buffer/seen 只存在于内存,于是
+// 「点了开始旁听 → 等页面加载/用户读弹窗 → SW 被回收 → arm 变 null
+// → 之后拦截到的数据全被当成未旁听直接丢弃」。
+// 这是"拦截器送来了数据却一条都没入库"的一条独立成因,与正则无关。
+// 因此:会话状态持久化到 storage,并在每次处理消息前先回灌。
 let arm = null;
 let buffer = [];
-// 诊断:无论是否在旁听期,都统计拦截器实际送来了多少个响应。
-// 此前未旁听时直接 ignored 丢弃且不留痕,导致"缓冲 0 条"无法区分
-// 是页面没发请求、还是拦截器压根没装上。
 // total = 拦截器看到的响应数;hit = 命中岗位接口的响应数;matched = 真解析出岗位的响应数。
 // hooked/relays 是"钩子是否装上"的独立证据:此前只有 total,为 0 时无法判断是没注入
 // 还是页面没发匹配请求,排查来回多花了两轮。
 let seen = { total: 0, hit: 0, matched: 0, jobs: 0, hooked: 0, relays: 0,
              hookedHref: "", lastUrl: "", lastAt: 0 };
+let hydrated = false;
+
+const STATE_KEY = "jp_collect_state";
+const ARM_TTL_MS = 30 * 60 * 1000;   // 旁听最长 30 分钟,超时自动收
+
+function freshSeen() {
+  return { total: 0, hit: 0, matched: 0, jobs: 0, hooked: 0, relays: 0,
+           hookedHref: "", lastUrl: "", lastAt: 0 };
+}
+
+async function persist() {
+  const snap = { arm, seen, buffer: buffer.slice(0, 300), saved_at: Date.now() };
+  try {
+    await chrome.storage.session.set({ [STATE_KEY]: snap });
+  } catch (e) {
+    // session 不可用时退回 local(仍然只存岗位字段,不存任何页面凭证)
+    try { await chrome.storage.local.set({ [STATE_KEY]: snap }); } catch (e2) { /* 忽略 */ }
+  }
+}
+
+async function hydrate() {
+  if (hydrated) return;
+  hydrated = true;
+  let snap = null;
+  try {
+    snap = (await chrome.storage.session.get(STATE_KEY))[STATE_KEY];
+    if (!snap) snap = (await chrome.storage.local.get(STATE_KEY))[STATE_KEY];
+  } catch (e) { /* 没有快照就当全新 */ }
+  if (!snap) return;
+  seen = Object.assign(freshSeen(), snap.seen || {});
+  buffer = Array.isArray(snap.buffer) ? snap.buffer : [];
+  arm = snap.arm || null;
+  if (arm) delete arm.error;      // 上一次 SW 生命周期里的错误不该继续显示
+  if (arm && Date.now() - (arm.started || 0) > ARM_TTL_MS) {
+    await flush();
+    arm = null;
+  }
+}
+
+async function clearState() {
+  try {
+    await chrome.storage.session.remove(STATE_KEY);
+    await chrome.storage.local.remove(STATE_KEY);
+  } catch (e) { /* 忽略 */ }
+}
 
 const ALIASES = {
   job_id: ["encryptJobId", "jobId", "id", "positionId"],
@@ -179,7 +228,8 @@ function extractJobs(obj) {
 }
 
 async function flush() {
-  if (!buffer.length || !arm) return 0;  const cfg = await getConfig();
+  if (!buffer.length || !arm) return 0;
+  const cfg = await getConfig();
   if (!cfg.token) return 0;
   const items = buffer.splice(0, buffer.length);
   const base = String(cfg.endpoint || "").replace(/\/+$/, "");
@@ -187,34 +237,45 @@ async function flush() {
     const r = await fetch(base + "/api/v1/capture/api", {
       method: "POST",
       headers: { "Content-Type": "text/plain;charset=UTF-8" },
-      credentials: "omit",
+      credentials: "omit",     // 绝不附带任何 Cookie
       body: JSON.stringify({ token: cfg.token, client: "extension", platform: arm.platform,
                              site_name: arm.siteName, records: items }),
     });
     const d = await r.json().catch(() => ({}));
     arm.count += (d && (d.imported || d.collected)) || 0;
+    arm.lastError = null;
+    await persist();
     return items.length;
   } catch (e) {
+    // 失败要把数据放回去,否则这一批就静默消失了
     buffer.unshift(...items);
+    arm.lastError = String(e && e.message || e).slice(0, 160);
+    await persist();
     return 0;
   }
 }
 
-const FRESH_SEEN = () => ({ total: 0, hit: 0, matched: 0, jobs: 0, hooked: 0, relays: 0,
-                            hookedHref: "", lastUrl: "", lastAt: 0 });
+let persistTimer = null;
+function schedulePersist() {
+  if (persistTimer) return;
+  persistTimer = setTimeout(async () => {
+    persistTimer = null;
+    try { await persist(); } catch (e) { /* 忽略 */ }
+  }, 700);
+}
 
-function onEvent(msg, sendResponse) {
+function handleEvent(msg) {
   const kind = String(msg.kind || "resp");
   if (kind === "hook") {
     seen.hooked += 1;
     seen.hookedHref = String(msg.href || "").slice(0, 200);
-    sendResponse({ ok: true });
-    return;
+    schedulePersist();
+    return { ok: true, hooked: true };
   }
   if (kind === "relay") {
     seen.relays += 1;
-    sendResponse({ ok: true });
-    return;
+    schedulePersist();
+    return { ok: true };
   }
   seen.total += 1;
   if (msg.hit) seen.hit += 1;
@@ -225,46 +286,75 @@ function onEvent(msg, sendResponse) {
   if (recs.length && arm) {
     buffer.push(...recs);
     if (buffer.length >= 30) flush();
+    else schedulePersist();
+  } else {
+    schedulePersist();
   }
-  sendResponse({ ok: true, buffered: buffer.length });
+  return { ok: true, armed: !!arm, buffered: buffer.length };
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
-  if (msg.type === "jp_evt") { onEvent(msg, sendResponse); return true; }
-  // 兼容旧版 relay.js(用户没刷新插件时仍在用)
-  if (msg.type === "api_payload") { onEvent(msg, sendResponse); return true; }
-  if (msg.type === "arm") {
-    arm = { platform: msg.platform || "boss", siteName: msg.siteName || "",
-            started: Date.now(), count: 0 };
-    buffer = [];
-    seen = FRESH_SEEN();
-    // 钩子来自 manifest 的静态 content_scripts(world:MAIN 已确认可用),
-    // 但必须重载一次页面:保证钩子比页面自己的首次接口请求更早装上。
-    // 上一轮用 chrome.scripting.registerContentScripts 动态注册是错的方向 ——
-    // 动态注册要求 hosts 授权,而插件只申请了 127.0.0.1,所以静默失败。
-    if (msg.tabId) {
-      chrome.tabs.reload(msg.tabId, { bypassCache: true }).catch((e) => {
-        arm.error = "无法重载页面:" + (e && e.message || e);
-      });
-    } else {
-      arm.error = "读不到当前标签页,请在本页重新点击";
+  // 本监听器只接管采集会话相关消息;其余(capture/probe)交给上面那个监听器。
+  // 若在这里对未知类型也回一句,会把「采集当前页」的响应抢掉。
+  const mine = ["jp_evt", "api_payload", "arm", "disarm", "status"];
+  if (!mine.includes(msg.type)) return;
+  (async () => {
+    await hydrate();
+    if (msg.type === "jp_evt" || msg.type === "api_payload") {
+      sendResponse(handleEvent(msg));
+      return;
     }
-    sendResponse({ ok: true });
-    return true;
-  }
-  if (msg.type === "disarm") {
-    flush().then((n) => { const c = arm ? arm.count : 0; arm = null;
-      sendResponse({ ok: true, flushed: n, imported: c }); });
-    return true;
-  }
-  if (msg.type === "status") {
-    sendResponse({ ok: true, armed: !!arm, buffered: buffer.length, seen,
-                   error: arm && arm.error,
-                   platform: arm && arm.platform, siteName: arm && arm.siteName,
-                   count: arm ? arm.count : 0 });
-    return true;
-  }
+    if (msg.type === "arm") {
+      arm = { platform: msg.platform || "boss", siteName: msg.siteName || "",
+              started: Date.now(), count: 0 };
+      buffer = [];
+      seen = freshSeen();
+      // 钩子来自 manifest 的静态 content_scripts(world:MAIN),
+      // 但必须重载一次页面:保证钩子比页面自己的首次接口请求更早装上。
+      // 不用 chrome.scripting.registerContentScripts 动态注册 ——
+      // 那要求 hosts 授权,而插件只申请了 127.0.0.1,会静默失败。
+      if (msg.tabId) {
+        chrome.tabs.reload(msg.tabId, { bypassCache: true }).catch((e) => {
+          arm.error = "无法重载页面:" + (e && e.message || e);
+        });
+      } else {
+        arm.error = "读不到当前标签页,请在本页重新点击";
+      }
+      await persist();
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.type === "disarm") {
+      const n = await flush();
+      const c = arm ? arm.count : 0;
+      arm = null;
+      buffer = [];
+      await persist();
+      await clearState();
+      sendResponse({ ok: true, flushed: n, imported: c });
+      return;
+    }
+    if (msg.type === "status") {
+      sendResponse({ ok: true, armed: !!arm, buffered: buffer.length, seen,
+                     error: arm && (arm.error || arm.lastError),
+                     platform: arm && arm.platform, siteName: arm && arm.siteName,
+                     count: arm ? arm.count : 0 });
+      return;
+    }
+  })().catch((e) => {
+    try { sendResponse({ ok: false, error: String(e && e.message || e) }); } catch (e2) { /* 忽略 */ }
+  });
+  return true;   // 异步响应
 });
 
+// 周期上报:SW 被回收后 setInterval 会失效,alarms 能在唤醒后继续触发。
+try {
+  chrome.alarms.create("jp-flush", { periodInMinutes: 1 });
+  chrome.alarms.onAlarm.addListener(async (a) => {
+    if (!a || a.name !== "jp-flush") return;
+    await hydrate();
+    if (buffer.length) await flush();
+  });
+} catch (e) { /* 无 alarms 权限时退回定时器 */ }
 setInterval(() => { if (buffer.length) flush(); }, 6000);

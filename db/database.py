@@ -378,9 +378,20 @@ def init_db() -> None:
 
     init_ai_config_table(conn)
     migrate_capture_columns(conn)
+    migrate_growth_columns(conn)
     migrate_audit_detail(conn)
     migrate_hot_indexes(conn)
     conn.commit()
+
+
+def migrate_growth_columns(conn) -> None:
+    """成长任务补目标日期(用户:没有时间维度,"三个月补齐"无法落地)。
+
+    用 table_xinfo 而不是 table_info:后者不返回生成列,本文件里已经踩过这个坑。
+    """
+    cols = {r["name"] for r in conn.execute("PRAGMA table_xinfo(growth_milestones)").fetchall()}
+    if cols and "due_date" not in cols:
+        conn.execute("ALTER TABLE growth_milestones ADD COLUMN due_date TEXT")
 
 
 def migrate_audit_detail(conn) -> None:

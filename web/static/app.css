@@ -1969,3 +1969,29 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) {
 .resume-raw { margin-top: var(--s4); border-top: 1px solid var(--line); padding-top: var(--s3); }
 .resume-raw > summary { font-size: 12px; font-weight: 700; color: var(--content-2); cursor: pointer; }
 .resume-raw[open] > summary { margin-bottom: var(--s2); }
+
+/* ================= 工坊依赖链:把"卡在哪一步"显示出来 ================= */
+.pipeline { display: flex; flex-direction: column; gap: 8px; }
+.pipeline-step {
+  display: grid; grid-template-columns: 26px 1fr auto; gap: 12px; align-items: center;
+  padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: var(--r-control);
+  background: var(--surface-2);
+}
+.pipeline-step i {
+  width: 26px; height: 26px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  font-style: normal; font-size: 12px; font-weight: 800;
+  background: var(--surface); color: var(--content-3);
+  border: 1px solid var(--line-strong);
+}
+.pipeline-step.done i { background: var(--ok-weak); color: var(--ok); border-color: transparent; }
+.pipeline-step.next { border-color: var(--accent); background: var(--accent-weak); }
+.pipeline-step.next i { background: var(--accent); color: #fff; border-color: transparent; }
+.pipeline-text { display: flex; flex-direction: column; min-width: 0; }
+.pipeline-text strong { font-size: 13px; color: var(--content); }
+.pipeline-text small { font-size: 11.5px; color: var(--content-3); }
+@media (max-width: 760px) {
+  .pipeline-step { grid-template-columns: 26px 1fr; }
+  .pipeline-step .btn { grid-column: 2; justify-self: start; }
+}

@@ -76,7 +76,6 @@ function esc(s) {
 const NAV_TITLES = {
   dashboard: ["工作台", "岗位进来后自动分析;你只需要看结果"],
   jobs: ["岗位发现", "统一岗位库 · 来源透明 · 采集后自动匹配"],
-  monitors: ["监测任务", "仅已授权来源可后台自动访问;手动导入按新导入即匹配"],
   resumes: ["我的简历", "上传即自动解析;内容直接用于匹配,不需要再抄一遍"],
   progress: ["求职进度", "投递状态由你确认;系统不会把打开链接误记为已投递"],
   sources: ["数据连接", "连接状态可审计;不提供 Cookie/密码输入"],
@@ -157,6 +156,17 @@ function connectSSE() {
     try {
       const data = JSON.parse(ev.data);
       if (data.type === "job.match") { toast(`新匹配岗位:${data.payload.title}(${data.payload.score} 分)`); refreshNotifications(); }
+      // 后台自动分析跑完 → 不用刷新页面就能看到结果
+      if (data.type === "analysis.done") {
+        const p = data.payload || {};
+        toast(`自动分析完成:${p.hard_passed || 0} 个岗位符合硬条件`);
+        refreshNotifications();
+        loadAnalysis().then(() => {
+          const chip = document.querySelector(".page-actions .analysis-chip");
+          if (chip) chip.outerHTML = analysisChipHtml(state.analysis);
+          if (pageFromPath() === "dashboard") renderPage("dashboard");
+        });
+      }
     } catch {}
   };
   es.onerror = () => { /* 浏览器会自动重连;页面卸载时由 pagehide 主动关闭 */ };
@@ -208,7 +218,7 @@ async function copyTextSmart(text, hintAfter) {
 }
 
 // ---------- 路由 ----------
-const PAGE_KEYS = ["dashboard", "jobs", "monitors", "resumes", "progress",
+const PAGE_KEYS = ["dashboard", "jobs", "resumes", "progress",
                    "sources", "settings", "market", "career", "growth", "workshop"];
 
 function pageFromPath() {
@@ -346,7 +356,7 @@ async function renderPage(page) {
     history.replaceState(null, "", page === "dashboard" ? "/app" : `/app/${page}`);
   }
   const renderers = {
-    dashboard: renderDashboard, jobs: renderJobs, monitors: renderMonitors,
+    dashboard: renderDashboard, jobs: renderJobs,
     resumes: renderResumes, progress: renderProgress, sources: renderSources, settings: renderSettings,
     market: renderMarket, career: renderCareer, growth: renderGrowth, workshop: renderWorkshop,
   };
@@ -423,11 +433,10 @@ async function openProfileModal() {
 async function renderDashboard() {
   const body = document.getElementById("pageBody");
   body.innerHTML = '<p class="note">加载中…</p>';
-  const [jobs, notifications, applications, monitors, sources] = await Promise.all([
+  const [jobs, notifications, applications, sources] = await Promise.all([
     api("GET", "/jobs?limit=100").catch(() => []),
     api("GET", "/notifications?unread_only=true").catch(() => []),
     api("GET", "/applications").catch(() => []),
-    api("GET", "/monitor-tasks").catch(() => []),
     api("GET", "/sources").catch(() => []),
   ]);
   const activeJobs = jobs.filter((j) => j.status === "active");
@@ -439,7 +448,13 @@ async function renderDashboard() {
     .slice(0, 3)
     .map((m) => ({ m, j: jobById[m.job_id] || null }));
   const following = applications.filter((a) => ["applied", "viewed", "contacting", "interview_scheduled"].includes(a.status)).length;
-  const activeMonitors = monitors.filter((m) => m.status === "active").length;
+  // 「监测任务」页已移除,这里改为展示当日新增岗位数(仍是真实入库数据)
+  const todayStr = new Date().toDateString();
+  const todayNew = activeJobs.filter((j) => {
+    if (!j.first_seen_at) return false;
+    const d = new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(j.first_seen_at) ? j.first_seen_at : j.first_seen_at + "Z");
+    return !Number.isNaN(d.getTime()) && d.toDateString() === todayStr;
+  }).length;
   const sourceLogo = (s) => `<div class="source-logo ${s.name.includes("公共") ? "green" : s.name.includes("鱼泡") ? "orange" : ""}">${esc(s.name.slice(0, 1))}</div>`;
   body.innerHTML = `
     ${!state.profiles.length ? `<div class="card panel callout" style="margin-bottom:var(--s4);display:flex;align-items:center;gap:var(--s4);flex-wrap:wrap">
@@ -449,7 +464,7 @@ async function renderDashboard() {
       <div class="card stat-card"><div class="stat-top">岗位库总数</div><div class="stat-number">${activeJobs.length}</div><div class="stat-foot">当前有效岗位</div></div>
       <div class="card stat-card"><div class="stat-top">符合硬条件</div><div class="stat-number">${matches.filter(m => m.hard_passed).length}</div><div class="stat-foot">来自当前求职目标</div></div>
       <div class="card stat-card"><div class="stat-top">待跟进机会</div><div class="stat-number">${following}</div><div class="stat-foot">已投递 / 沟通中 / 面试安排</div></div>
-      <div class="card stat-card"><div class="stat-top">进行中监测</div><div class="stat-number">${activeMonitors}</div><div class="stat-foot">仅授权来源自动访问</div></div>
+      <div class="card stat-card"><div class="stat-top">今日新增岗位</div><div class="stat-number">${todayNew}</div><div class="stat-foot">采集与同步入库</div></div>
     </div>
     <div class="overview-grid">
       <section class="card panel">
@@ -476,11 +491,7 @@ async function renderDashboard() {
             <div class="connector-info"><strong>${esc(s.name)}</strong><small>${esc((s.capabilities && s.capabilities.note) || "").slice(0, 26)}</small></div>
             <span class="status-text ${s.capabilities && s.capabilities.manual_sync ? "" : "manual"}">${s.capabilities && s.capabilities.manual_sync ? "可同步" : "手动模式"}</span>
           </div>`).join("")}</div>
-        <div class="source-status-note">自动监测仅对获得许可的数据源开放;手动导入与公开同步岗位会立即进入匹配流程。</div>
-        <div class="panel-head" style="margin-top:20px"><h3>监测任务</h3><button class="text-link" data-nav="monitors">管理 ↗</button></div>
-        ${monitors.length ? monitors.slice(0, 3).map((m) => `
-          <div class="timeline"><div class="timeline-item"><span class="timeline-time">${fmtClock(m.last_run_at || m.created_at)}</span><i class="timeline-dot"></i>
-          <div class="timeline-content"><strong>${esc(m.name)}</strong><p>${m.status === "active" ? "运行中 · 手动导入驱动" : esc(m.status)}</p></div></div></div>`).join("") : '<p class="note">暂无监测任务。</p>'}
+        <div class="source-status-note">手动导入、插件采集与公开同步的岗位都会立即进入自动分析流程。</div>
       </aside>
     </div>`;
   bindNavLinks(body);
@@ -799,78 +810,6 @@ window.matchFeedback = async function (matchId, feedback) {
     await api("POST", `/job-matches/${matchId}/feedback`, { feedback });
     toast("反馈已记录,将影响后续排序");
   } catch (e) { toast(e.message); }
-};
-
-// ---------- 监测任务 ----------
-async function renderMonitors() {
-  const body = document.getElementById("pageBody");
-  const tasks = await api("GET", "/monitor-tasks").catch(() => []);
-  const sourceBoxes = state.sources.map((s) => `
-    <label class="checkline" style="display:flex">
-      <input type="checkbox" value="${s.id}" data-autocap="${s.capabilities.auto_monitor ? 1 : 0}"/>
-      <span>${esc(s.name)}</span>
-      <span class="tag ${s.capabilities.auto_monitor ? "green" : "gray"}" style="margin-left:auto">${s.capabilities.auto_monitor ? "可自动" : "仅手动导入"}</span>
-    </label>`).join("");
-  body.innerHTML = `
-    <div class="notice-box">只有官方 API 或其他明确允许后台监测的数据源,才会启用无人值守定时任务;手动导入与公开同步来源按新导入事件触发匹配,不会伪装成实时监测。</div>
-    <div class="card panel">
-      <div class="panel-head">
-        <h3>你的监测计划 <span class="tag green" style="margin-left:6px">任务引擎就绪</span></h3>
-        <button class="btn btn-primary btn-sm" id="newMonitor">＋ 新建监测</button>
-      </div>
-      ${tasks.length ? tasks.map((m) => `
-        <div class="settings-row">
-          <div style="display:flex;align-items:flex-start;gap:12px">
-            <div class="task-check">◷</div>
-            <div><strong>${esc(m.name)}</strong>
-              <p>来源 ${m.source_ids.length} 个 · ${esc(m.schedule_type)} ${esc(m.schedule_expression)} · 最后检查 ${fmtTime(m.last_run_at)}</p></div>
-          </div>
-          <div class="row-actions">
-            <span class="tag ${m.status === "active" ? "green" : m.status === "paused" ? "yellow" : "gray"}">${m.status === "active" ? "运行中" : m.status === "paused" ? "已暂停" : "已停止"}</span>
-            ${m.status === "active"
-              ? `<button class="btn btn-secondary btn-sm" onclick="setMonitor('${m.id}','paused')">暂停</button>`
-              : `<button class="btn btn-secondary btn-sm" onclick="setMonitor('${m.id}','active')">恢复</button>`}
-            <button class="btn btn-quiet btn-sm" onclick="setMonitor('${m.id}','stopped')">停止</button>
-          </div>
-        </div>`).join("") : '<div class="empty-state">暂无监测任务。创建后仅授权来源进入自动调度;其余按导入事件驱动。</div>'}
-    </div>`;
-  document.getElementById("newMonitor").onclick = () => {
-    if (!state.profiles.length) {
-      toast("先上传简历,系统会自动建立求职档案");
-      return renderPage("resumes");
-    }
-    openModal(`
-      <div class="modal-head"><h3>新建监测任务</h3><button class="modal-close" onclick="closeModal()">×</button></div>
-      <div class="field"><label>任务名称 *</label><input type="text" id="mtName" placeholder="例如:每天早上看深圳 AI 岗位"/></div>
-      <div class="field"><label>关联画像</label><select id="mtProfile">${state.profiles.map((p) => `<option value="${p.id}">${esc(p.title)}</option>`).join("")}</select></div>
-      <div class="field"><label>数据源范围</label>${sourceBoxes}</div>
-      <div class="two-col">
-        <div class="field"><label>频率</label><select id="mtSchedType"><option value="daily">每天</option><option value="weekly">每周</option><option value="event">仅导入事件驱动</option></select></div>
-        <div class="field"><label>时间窗</label><input type="text" id="mtTime" value="09:00"/></div>
-      </div>
-      <p class="note">未获自动访问授权的来源不会被后台访问;相关岗位通过手动导入进入匹配流程。不会伪装成实时监测。</p>
-      <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">取消</button><button class="btn btn-primary" id="mtSave">创建</button></div>
-    `);
-    document.getElementById("mtSave").onclick = async () => {
-      try {
-        const ids = [...document.querySelectorAll('#modalBox input[type=checkbox]:checked')].map((c) => c.value);
-        const payload = {
-          name: document.getElementById("mtName").value,
-          career_profile_id: document.getElementById("mtProfile").value,
-          source_ids: ids,
-          schedule_type: document.getElementById("mtSchedType").value,
-          schedule_time: document.getElementById("mtTime").value,
-        };
-        if (!payload.name.trim()) throw new Error("请填写任务名称");
-        const r = await api("POST", "/monitor-tasks", payload);
-        closeModal(); toast(r.note || "已创建"); renderPage("monitors");
-      } catch (e) { toast(e.message); }
-    };
-  };
-}
-window.setMonitor = async function (id, status) {
-  try { await api("PATCH", `/monitor-tasks/${id}`, { status }); toast("已更新"); renderPage("monitors"); }
-  catch (e) { toast(e.message); }
 };
 
 // ---------- 简历中心(原型结构) ----------
@@ -2344,13 +2283,15 @@ async function renderGrowth() {
   const allMs = plans.flatMap((p) => p.milestones || []);
   const done = allMs.filter((m) => m.status === "done").length;
   const pct = allMs.length ? Math.round(done / allMs.length * 100) : 0;
+  const overdue = allMs.filter((m) => m.overdue).length;
+  const noDue = allMs.filter((m) => !m.due_date && m.status !== "done").length;
   body.innerHTML = `
     <div class="notice-box"><strong>成长建议不是培训广告:</strong>优先选择与目标岗位真实要求相关、投入成本可承受、能产出项目或能力证据的任务。学习记录不等于技能掌握,完成只能由你确认。</div>
     <div class="stat-grid">
       <div class="card stat-card"><div class="stat-top">成长任务</div><div class="stat-number">${allMs.length}</div><div class="stat-foot">来自 ${plans.length} 个计划</div></div>
       <div class="card stat-card"><div class="stat-top">已完成</div><div class="stat-number">${done}</div><div class="stat-foot">均由用户确认</div></div>
       <div class="card stat-card"><div class="stat-top">路径进度</div><div class="stat-number">${pct}%</div><div class="stat-foot"><div class="progress-track" style="margin-top:6px"><div class="progress-fill" style="width:${pct}%"></div></div></div></div>
-      <div class="card stat-card"><div class="stat-top">待沉淀证据</div><div class="stat-number">${done}</div><div class="stat-foot">完成后可进入事实库</div></div>
+      <div class="card stat-card"><div class="stat-top">逾期任务</div><div class="stat-number">${overdue}</div><div class="stat-foot">${overdue ? "已过目标日期,建议改期或拆分" : "暂无逾期"}${noDue ? ` · ${noDue} 项未设日期` : ""}</div></div>
     </div>
     <div class="row-actions" style="margin-bottom:var(--s4)">
       <button class="btn btn-primary btn-sm" id="gpNew">＋ 手动新建计划</button>
@@ -2368,12 +2309,14 @@ async function renderGrowth() {
               <div class="job-title-line">
                 <strong>${esc(m.title)}</strong>
                 <span class="tag ${m.status === "done" ? "green" : m.status === "doing" ? "blue" : m.status === "blocked" ? "red" : "gray"}">${esc(LABELS.milestone_status[m.status] || m.status)}</span>
+                ${m.overdue ? '<span class="tag red">已逾期</span>' : ""}
               </div>
               <div class="job-meta"><span>交付物 ${esc(m.deliverable)}</span></div>
-              <div class="job-meta"><span>验收 ${esc(m.acceptance_criteria || "—")}</span><span>预计投入 ${esc(m.estimated_effort || "—")}</span>${m.completed_at ? `<span>完成于 ${fmtTime(m.completed_at)}</span>` : ""}</div>
+              <div class="job-meta">${m.due_date ? `<span${m.overdue ? ' class="text-danger"' : ""}>目标 ${esc(m.due_date)}</span>` : '<span class="micro">未设目标日期</span>'}<span>验收 ${esc(m.acceptance_criteria || "—")}</span><span>预计投入 ${esc(m.estimated_effort || "—")}</span>${m.completed_at ? `<span>完成于 ${fmtTime(m.completed_at)}</span>` : ""}</div>
               ${m.rationale ? `<div class="micro" style="margin-top:4px">${esc(m.rationale)}</div>` : ""}
             </div>
             <div class="row-actions">
+              <button class="btn btn-quiet btn-sm" onclick="msEdit('${m.id}')">编辑</button>
               ${m.status !== "done" ? `
                 <button class="btn btn-secondary btn-sm" onclick="msStatus('${m.id}','doing')">开始</button>
                 <button class="btn btn-quiet btn-sm" onclick="msStatus('${m.id}','blocked')">受阻</button>
@@ -2390,18 +2333,46 @@ async function renderGrowth() {
       <div class="field"><label>首个任务 *</label><input type="text" id="gmTitle"/></div>
       <div class="field"><label>可验收交付物 *(GP-003)</label><input type="text" id="gmDeliv" placeholder="例如:一个可运行的小项目 + 复盘记录"/></div>
       <div class="field"><label>验收标准</label><input type="text" id="gmAccept" placeholder="如何检查算完成"/></div>
+      <div class="field"><label>目标日期(可选)</label><input type="date" id="gmDue"/></div>
       <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">取消</button><button class="btn btn-primary" id="gpSave">创建</button></div>`);
     document.getElementById("gpSave").onclick = async () => {
       try {
         await api("POST", "/growth/plans", { title: document.getElementById("gpTitle").value,
           target_role_name: document.getElementById("gpRole").value || null,
           milestones: [{ title: document.getElementById("gmTitle").value, deliverable: document.getElementById("gmDeliv").value,
-            acceptance_criteria: document.getElementById("gmAccept").value || "待补充" }] });
+            acceptance_criteria: document.getElementById("gmAccept").value || "待补充",
+            due_date: document.getElementById("gmDue").value || null }] });
         closeModal(); toast("已创建"); renderPage("growth");
       } catch (e) { toast(e.message); }
     };
   };
 }
+window.msEdit = async function (id) {
+  const plans = await api("GET", "/growth/plans").catch(() => []);
+  const m = plans.flatMap((p) => p.milestones || []).find((x) => x.id === id);
+  if (!m) { toast("任务不存在,请刷新页面"); return; }
+  openModal(`
+    <div class="modal-head"><h3>编辑成长任务</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+    <div class="field"><label>任务标题 *</label><input type="text" id="meTitle" value="${esc(m.title)}"/></div>
+    <div class="field"><label>可验收交付物 *</label><input type="text" id="meDeliv" value="${esc(m.deliverable || "")}"/></div>
+    <div class="field"><label>验收标准</label><input type="text" id="meAccept" value="${esc(m.acceptance_criteria === "待补充" ? "" : m.acceptance_criteria || "")}" placeholder="留空则标记为待补充"/></div>
+    <div class="field"><label>预计投入</label><input type="text" id="meEffort" value="${esc(m.estimated_effort === "待补充" ? "" : m.estimated_effort || "")}" placeholder="例如:每周 4 小时 × 3 周"/></div>
+    <div class="field"><label>目标日期</label><input type="date" id="meDue" value="${esc(m.due_date || "")}"/><div class="micro" style="margin-top:4px">清空表示不设日期;逾期只提示,不会自动改状态。</div></div>
+    <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">取消</button><button class="btn btn-primary" id="meSave">保存</button></div>`);
+  document.getElementById("meSave").onclick = async () => {
+    try {
+      await api("PATCH", `/growth/milestones/${id}`, {
+        title: document.getElementById("meTitle").value.trim(),
+        deliverable: document.getElementById("meDeliv").value.trim(),
+        acceptance_criteria: document.getElementById("meAccept").value.trim() || "待补充",
+        estimated_effort: document.getElementById("meEffort").value.trim() || "待补充",
+        due_date: document.getElementById("meDue").value || "",
+      });
+      closeModal(); toast("已保存"); renderPage("growth");
+    } catch (e) { toast(e.message); }
+  };
+};
+
 window.msStatus = async function (id, status) {
   try { await api("PATCH", `/growth/milestones/${id}`, { status }); renderPage("growth"); }
   catch (e) { toast(e.message); }
@@ -2416,11 +2387,19 @@ window.msDone = function (id) {
     catch (e) { toast(e.message); }
   };
 };
-window.msHarvest = function (id) {
+window.msHarvest = async function (id) {
+  // 先取后端按任务起草的草稿(不写库),用户在此基础上改;
+  // 此前是直接落库且用户看不到写了什么。
+  let suggested = "";
+  try {
+    const p = await api("POST", `/growth/milestones/${id}/harvest-fact`, { preview: true });
+    suggested = p.suggested_content || "";
+  } catch (e) { /* 取不到草稿就留空,不阻塞 */ }
   openModal(`
     <div class="modal-head"><h3>沉淀为简历事实</h3><button class="modal-close" onclick="closeModal()">×</button></div>
-    <p class="note">请描述成果事实(做了什么、何时、职责、结果来源)。添加后为「用户自述」状态;补充材料并确认后才可作为确定事实进入简历草稿。</p>
-    <div class="field"><textarea id="hfContent" placeholder="例如:独立完成配电箱改造项目(2026-11,负责方案与实施,验收记录见附件)"></textarea></div>
+    <p class="note">下面是系统按任务内容起草的,请改成你自己的表述(做了什么、何时、职责、结果来源)。
+      添加后为「用户自述」状态;补充材料并确认后才可作为确定事实进入简历草稿。</p>
+    <div class="field"><textarea id="hfContent" placeholder="例如:独立完成配电箱改造项目(2026-11,负责方案与实施,验收记录见附件)">${esc(suggested)}</textarea></div>
     <label class="checkline" style="display:flex"><input type="checkbox" id="hfMetric"/> 内容包含业绩数字,且我有原始数据依据</label>
     <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">取消</button><button class="btn btn-primary" id="hfSave">添加事实</button></div>`);
   document.getElementById("hfSave").onclick = async () => {
@@ -2499,15 +2478,61 @@ function humanRef(sourceType, sourceRef) {
 }
 
 // ---------- 简历工坊 ----------
+// 工坊依赖链:把"我到底卡在哪一步"直接说出来并给按钮。
+// 此前页面只显示"暂无事实",用户完全不知道前面还缺简历解析。
+function pipelineHtml(p) {
+  if (!p) return "";
+  return `
+    <div class="card panel" style="margin-bottom:var(--s4)">
+      <div class="panel-head"><h3>还差什么</h3>
+        <span class="micro">${p.ready ? "已就绪" : `卡在第 ${(p.steps || []).findIndex((s) => !s.done) + 1} / ${(p.steps || []).length} 步`}</span></div>
+      <div class="pipeline">${(p.steps || []).map((s, i) => `
+        <div class="pipeline-step ${s.done ? "done" : (i === (p.steps || []).findIndex((x) => !x.done) ? "next" : "todo")}">
+          <i>${s.done ? "✓" : i + 1}</i>
+          <div class="pipeline-text">
+            <strong>${esc(s.label)}</strong>
+            <small>${s.done ? `${s.count} 项已完成` : esc(s.hint || "")}</small>
+          </div>
+          ${!s.done ? `<button class="btn btn-secondary btn-sm" onclick="renderPage('${esc(s.action)}')">${i === (p.steps || []).findIndex((x) => !x.done) ? "去处理" : "前往"}</button>` : ""}
+        </div>`).join("")}</div>
+      ${p.pending_facts ? `<div class="source-status-note">另有 ${p.pending_facts} 条待核验事实:默认不进入草稿,确认后才可用。</div>` : ""}
+    </div>`;
+}
+
+window.draftEdit = async function (draftId) {
+  const drafts = await api("GET", "/resume/drafts").catch(() => []);
+  const d = drafts.find((x) => x.id === draftId);
+  if (!d) { toast("草稿不存在,请刷新页面"); return; }
+  openModal(`
+    <div class="modal-head"><h3>编辑草稿</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+    <p class="note">可以直接改正文。保存后事实关联仍按生成时的条目,你手动新增或改写的段落需要你自行确认来源。</p>
+    <div class="field"><textarea id="deContent" rows="18" style="min-height:320px">${esc(d.draft_content || "")}</textarea></div>
+    <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">取消</button><button class="btn btn-primary" id="deSave">保存</button></div>`);
+  document.getElementById("deSave").onclick = async () => {
+    try {
+      const r = await api("PATCH", `/resume/drafts/${draftId}`, { draft_content: document.getElementById("deContent").value });
+      closeModal();
+      const bad = ((r.validation && r.validation.issues) || []).length;
+      toast(bad ? `已保存;校验发现 ${bad} 处需要核对` : "已保存");
+      renderPage("workshop");
+    } catch (e) { toast(e.message); }
+  };
+};
+
 async function renderWorkshop() {
   const body = document.getElementById("pageBody");
-  const [facts, drafts] = await Promise.all([api("GET", "/resume/facts"), api("GET", "/resume/drafts").catch(() => [])]);
+  const [facts, drafts, pipeline] = await Promise.all([
+    api("GET", "/resume/facts"),
+    api("GET", "/resume/drafts").catch(() => []),
+    api("GET", "/resume/pipeline").catch(() => null),
+  ]);
   const statusTag = (k) => {
     const [text, tone] = LABELS.evidence_status[k] || [k, "gray"];
     return `<span class="tag ${tone}">${esc(text)}</span>`;
   };
   body.innerHTML = `
     <div class="notice-box"><strong>真实性保护:</strong>只有已确认或明确标注为用户自述的事实可进入草稿;缺少证据或待核验的内容会被阻止。用户确认不等于第三方独立核验。</div>
+    ${pipelineHtml(pipeline)}
     <div class="row-actions" style="margin-bottom:var(--s4)">
       <button class="btn btn-primary btn-sm" id="wfImportFacts">从简历导入事实</button>
       <button class="btn btn-secondary btn-sm" id="wfNewFact">＋ 添加单条事实</button>
@@ -2551,7 +2576,10 @@ async function renderWorkshop() {
                 <span>${fmtTime(d.created_at)}</span>
               </div>
             </div>
-            <button class="btn btn-secondary btn-sm" onclick="draftDetail('${d.id}')">查看 / 校验</button>
+            <div class="row-actions">
+              <button class="btn btn-secondary btn-sm" onclick="draftDetail('${d.id}')">查看 / 校验</button>
+              <button class="btn btn-quiet btn-sm" onclick="draftEdit('${d.id}')">编辑</button>
+            </div>
           </div>`).join("") || '<div class="empty-state">暂无草稿。</div>'}
       </div>
     </div>`;

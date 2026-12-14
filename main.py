@@ -203,7 +203,9 @@ def app_shell(request: Request):
 @app.get("/app/{page}", response_class=HTMLResponse)
 def app_page(request: Request, page: str):
     uid = user_id_from_request(request)
-    if page not in ("dashboard", "jobs", "monitors", "resumes", "progress", "sources", "settings",
+    # 「AI Agent」与「监测任务」两个页面已按产品决策移除(分析改为后台自动进行)。
+    # 对应后端能力保留(agent_tasks / monitor_tasks),只是不再作为页面暴露。
+    if page not in ("dashboard", "jobs", "resumes", "progress", "sources", "settings",
                     "market", "career", "growth", "workshop"):
         raise HTTPException(404, "页面不存在")
     # 每次页面渲染都查一次画像列表,但模板根本不用它 —— 去掉这次多余查询
@@ -1299,6 +1301,21 @@ async def api_resume_fact_confirm(request: Request, fact_id: str, payload: dict)
 def api_resume_fact_delete(request: Request, fact_id: str):
     try:
         return resume_workshop_service.delete_fact(user_id_from_request(request), fact_id)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.get("/api/v1/resume/pipeline")
+def api_resume_pipeline(request: Request):
+    """工坊依赖链自检:现在卡在哪一步、下一步点哪里。"""
+    return resume_workshop_service.pipeline_status(user_id_from_request(request))
+
+
+@app.patch("/api/v1/resume/drafts/{draft_id}")
+async def api_draft_update(request: Request, draft_id: str, payload: dict):
+    """草稿可编辑(此前只能重新生成)。"""
+    try:
+        return resume_workshop_service.update_draft(user_id_from_request(request), draft_id, payload)
     except ValueError as e:
         raise _http(e)
 

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from ..db import database
 from ..security import audit, sanitizer
@@ -44,12 +45,45 @@ def _insert_milestone(tx, plan_id: str, m: dict, now: str) -> str:
     mid = sanitizer.new_id()
     tx.execute(
         "INSERT INTO growth_milestones (id, plan_id, skill_id, gap_analysis_id, title, rationale, deliverable,"
-        " acceptance_criteria, estimated_effort, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        " acceptance_criteria, estimated_effort, due_date, status, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (mid, plan_id, m.get("skill_id"), m.get("gap_analysis_id"), m["title"].strip(),
          m.get("rationale"), deliverable, m.get("acceptance_criteria") or "待补充",
-         m.get("estimated_effort") or "待补充", m.get("status") or "todo", now, now),
+         m.get("estimated_effort") or "待补充", _norm_date(m.get("due_date")),
+         m.get("status") or "todo", now, now),
     )
     return mid
+
+
+def _norm_date(value) -> str | None:
+    """把用户输入的日期规整成 YYYY-MM-DD;空值返回 None。
+
+    接受 '2026-03-31' / '2026/3/31' / '2026.3.31',其余一律视为非法(不猜)。
+    """
+    if value is None:
+        return None
+    s = str(value).strip()
+    if not s:
+        return None
+    m = re.match(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$", s)
+    if not m:
+        raise ValueError("目标日期格式应为 YYYY-MM-DD")
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1 <= mo <= 12 and 1 <= d <= 31):
+        raise ValueError("目标日期不合法")
+    return f"{y:04d}-{mo:02d}-{d:02d}"
+
+
+def _today_utc_date() -> str:
+    return database.utcnow()[:10]
+
+
+def _with_overdue(m: dict) -> dict:
+    """给任务加 overdue 标记:有目标日期、已过期、且尚未完成/归档。"""
+    due = m.get("due_date")
+    m["overdue"] = bool(due and due < _today_utc_date()
+                        and m.get("status") not in ("done", "archived"))
+    return m
 
 
 def create_plan_from_gap(user_id: str, payload: dict) -> dict:
@@ -91,8 +125,9 @@ def get_plan(plan_id: str, user_id: str) -> dict | None:
         return None
     d = dict(p)
     d["milestones"] = [
-        dict(m) for m in conn.execute(
-            "SELECT * FROM growth_milestones WHERE plan_id=? ORDER BY created_at", (plan_id,)
+        _with_overdue(dict(m)) for m in conn.execute(
+            "SELECT * FROM growth_milestones WHERE plan_id=? ORDER BY"
+            " CASE WHEN due_date IS NULL THEN 1 ELSE 0 END, due_date, created_at", (plan_id,)
         ).fetchall()
     ]
     return d
@@ -104,12 +139,14 @@ def list_plans(user_id: str) -> list[dict]:
         "SELECT * FROM growth_plans WHERE user_id=? ORDER BY created_at DESC", (user_id,)).fetchall()]
     for p in plans:
         p["milestones"] = [
-            dict(m) for m in conn.execute(
-                "SELECT id, title, deliverable, acceptance_criteria, estimated_effort, status, completed_at,"
-                " rationale, skill_id, created_at FROM growth_milestones WHERE plan_id=? ORDER BY created_at",
+            _with_overdue(dict(m)) for m in conn.execute(
+                "SELECT id, title, deliverable, acceptance_criteria, estimated_effort, due_date, status,"
+                " completed_at, rationale, skill_id, created_at FROM growth_milestones WHERE plan_id=?"
+                " ORDER BY CASE WHEN due_date IS NULL THEN 1 ELSE 0 END, due_date, created_at",
                 (p["id"],),
             ).fetchall()
         ]
+        p["overdue_count"] = sum(1 for m in p["milestones"] if m["overdue"])
     return plans
 
 
@@ -144,9 +181,16 @@ def update_milestone(user_id: str, milestone_id: str, payload: dict) -> dict:
         fields["status"] = status
     if status == "done":
         fields["completed_at"] = database.utcnow()
-    for k in ("deliverable", "acceptance_criteria", "estimated_effort"):   # 表无 notes 列,写入会报 no such column
-        if k in payload and payload[k]:
-            fields[k] = payload[k]
+    # 可编辑字段:此前只能改交付物/验收/投入,标题写错了也改不了,
+    # 生成时写死的"待补充"永远补不上。
+    for k in ("deliverable", "acceptance_criteria", "estimated_effort", "title", "rationale"):
+        if k in payload and payload[k] not in (None, ""):
+            fields[k] = str(payload[k]).strip()
+    if "due_date" in payload:
+        # 允许显式清空(传空字符串 = 不设目标日期)
+        fields["due_date"] = _norm_date(payload.get("due_date"))
+    if not fields:
+        raise ValueError("没有可更新的字段")
     sets = ", ".join(f"{k}=?" for k in fields)
     now = database.utcnow()
     with database.tx(immediate=True) as tx:
@@ -156,6 +200,22 @@ def update_milestone(user_id: str, milestone_id: str, payload: dict) -> dict:
     audit.log_action(user_id, "growth.milestone.update", "growth_milestone", milestone_id,
                      detail=f"status={status}", actor="user")
     return get_plan(m["plan_id"], user_id)
+
+
+def _suggest_fact_content(m) -> str:
+    """按任务本身起草一条事实,让用户在此基础上改,而不是面对空白框。
+
+    此前"沉淀为事实"直接落库、用户看不到写了什么;现在先给草稿。
+    """
+    parts = [str(m["title"] or "").strip()]
+    if m["deliverable"]:
+        parts.append(f"交付物:{m['deliverable']}")
+    acc = (m["acceptance_criteria"] or "").strip()
+    if acc and acc != "待补充":
+        parts.append(f"验收:{acc}")
+    if m["completed_at"]:
+        parts.append(f"完成于 {str(m['completed_at'])[:10]}")
+    return ";".join(p for p in parts if p)
 
 
 def fact_from_milestone(user_id: str, milestone_id: str, payload: dict) -> dict:
@@ -169,6 +229,14 @@ def fact_from_milestone(user_id: str, milestone_id: str, payload: dict) -> dict:
         raise ValueError("任务不存在")
     if m["status"] != "done":
         raise ValueError("任务完成后才能沉淀成果")
+
+    suggested = _suggest_fact_content(m)
+    if payload.get("preview"):
+        # 预览:只返回草稿,不写库
+        return {"preview": True, "suggested_content": suggested,
+                "fact_type": payload.get("fact_type") or "project",
+                "note": "以下是根据任务自动起草的;请改写成你自己的表述再确认。"}
+
     content = (payload.get("content") or "").strip()
     if not content:
         raise ValueError("请描述成果事实(交付物、时间、职责、结果)")

@@ -167,6 +167,83 @@ def tailor_draft(user_id: str, payload: dict) -> dict:
             "note": "草稿已生成;请逐段审阅后标记 reviewed;外发需走审批流程"}
 
 
+def pipeline_status(user_id: str) -> dict:
+    """工坊依赖链自检:告诉用户现在卡在哪一步、这一步该点哪里。
+
+    此前的空态只说"暂无数据",用户完全不知道是缺简历、缺事实还是没选岗位
+    (用户原话:"现在这样根本不会用,没有人会用")。
+    """
+    conn = database.get_conn()
+
+    def count(sql: str, params: list | None = None) -> int:
+        row = conn.execute(sql, params or []).fetchone()
+        return int(row[0]) if row else 0
+
+    resumes = count("SELECT COUNT(*) FROM resumes WHERE user_id=?", [user_id])
+    parsed = count("SELECT COUNT(*) FROM resume_versions rv JOIN resumes r ON r.id=rv.resume_id"
+                   " WHERE r.user_id=? AND rv.parse_status IN ('parsed','needs_review')", [user_id])
+    facts = count("SELECT COUNT(*) FROM resume_facts WHERE user_id=?", [user_id])
+    usable = count("SELECT COUNT(*) FROM resume_facts WHERE user_id=?"
+                   " AND evidence_status IN ('material_confirmed','user_claimed')", [user_id])
+    pending = count("SELECT COUNT(*) FROM resume_facts WHERE user_id=?"
+                    " AND evidence_status='pending_verification'", [user_id])
+    jobs = count("SELECT COUNT(*) FROM jobs WHERE status='active'")
+    drafts = count("SELECT COUNT(*) FROM resume_draft_versions WHERE user_id=?", [user_id])
+
+    steps = [
+        {"key": "resume", "label": "上传并解析简历", "done": parsed > 0, "count": parsed,
+         "action": "resumes", "hint": "简历是事实库的主要来源"},
+        {"key": "facts", "label": "生成职业事实", "done": facts > 0, "count": facts,
+         "action": "resumes", "hint": "上传简历后可一键导入经历/项目/证书"},
+        {"key": "confirm", "label": "确认事实可用", "done": usable > 0, "count": usable,
+         "action": "workshop", "hint": "待核验事实默认不能进草稿"},
+        {"key": "jobs", "label": "有可选的目标岗位", "done": jobs > 0, "count": jobs,
+         "action": "jobs", "hint": "粘贴或插件采集岗位后即可定制"},
+        {"key": "draft", "label": "生成定制草稿", "done": drafts > 0, "count": drafts,
+         "action": "workshop", "hint": "选择岗位与事实后生成"},
+    ]
+    blocked = next((s for s in steps if not s["done"]), None)
+    return {
+        "steps": steps,
+        "blocked_at": blocked["key"] if blocked else None,
+        "blocked_label": blocked["label"] if blocked else None,
+        "blocked_action": blocked["action"] if blocked else None,
+        "pending_facts": pending,
+        "ready": blocked is None,
+        "note": ("可以生成定制草稿了" if blocked is None
+                 else f"下一步:{blocked['label']}"),
+    }
+
+
+def update_draft(user_id: str, draft_id: str, payload: dict) -> dict:
+    """编辑草稿正文(RW-005 的补充:草稿生成后必须可改,不能只能重新生成)。
+
+    只改正文;陈述与事实的关联保持不变,并重新跑一次校验,
+    这样手改引入的业绩数字/缺失引用会立刻被标出来。
+    """
+    conn = database.get_conn()
+    draft = conn.execute("SELECT id, status FROM resume_draft_versions WHERE id=? AND user_id=?",
+                         (draft_id, user_id)).fetchone()
+    if not draft:
+        raise ValueError("草稿不存在")
+    content = payload.get("draft_content")
+    if content is None:
+        raise ValueError("缺少 draft_content")
+    content = str(content)
+    if len(content) > 20000:
+        raise ValueError("草稿正文过长(上限 20000 字符)")
+    with database.tx(immediate=True) as tx:
+        tx.execute("UPDATE resume_draft_versions SET draft_content=?, status='draft', reviewed_at=NULL"
+                   " WHERE id=?", (content, draft_id))
+    result = validate_claims(user_id, draft_id)
+    audit.log_action(user_id, "resume.draft.edit", "resume_draft", draft_id,
+                     detail=f"chars={len(content)}", actor="user")
+    return {"draft_id": draft_id, "draft_content": content,
+            "validation": result,
+            "note": "已保存并重新校验。注意:事实关联仍按生成时的条目,"
+                    "你手动新增/改写的段落需要你自行确认来源。"}
+
+
 def validate_claims(user_id: str, draft_id: str) -> dict:
     """陈述校验(RW-006/D6):检查每条陈述是否关联事实;缺失事实的进入人工审核。"""
     conn = database.get_conn()
