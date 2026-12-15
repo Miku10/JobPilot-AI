@@ -37,16 +37,33 @@
 
   const card = cards[idx];
 
-  // 卡片自身的标识:用于把描述对回列表接口那条记录
-  const text = (sel) => {
-    const el = card.querySelector(sel);
-    return el ? String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim() : "";
-  };
+  const clean = (s) => String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+  const text = (sel) => clean(card.querySelector(sel)
+    ? (card.querySelector(sel).innerText || card.querySelector(sel).textContent) : "");
+  // 卡片整行文本:实测城市是明文(如「长沙·岳麓区·含浦」),而薪资数字被
+  // BOSS 用自定义字形渲染,innerText 只剩「元」——所以城市从卡片取,
+  // 薪资只能靠拦截到的列表接口(那里是明文)。
+  const cardLines = String(card.innerText || "").split("\n").map((s) => s.trim()).filter(Boolean);
+  const CITY_LINE_RE = /^([\u4e00-\u9fa5]{2,8}(?:市)?)(?:[·\-]\s*([\u4e00-\u9fa5]{2,10}))*$/;
+  // 薪资写法差异大:15-20K / 8千-1.2万 / 10-15万 / 350-450元/天 / 11-20K·13薪
+  const SALARY_RE = /(\d+(?:\.\d+)?\s*(?:[Kk千万])?\s*[-~—]\s*\d+(?:\.\d+)?\s*(?:[Kk千万])|(?:\d+(?:\.\d+)?\s*(?:[Kk千万])?\s*[-~—]\s*)?\d+(?:\.\d+)?\s*元\s*\/\s*[天月日])\s*(?:·\s*\d+\s*薪)?/;
+
+  let city = "";
+  let salary = "";
+  for (const l of cardLines) {
+    if (!city) {
+      const cm = l.match(CITY_LINE_RE);
+      if (cm && /[·\-]/.test(l)) city = cm[1];
+    }
+    if (!salary) {
+      const sm = l.match(SALARY_RE);
+      if (sm) salary = sm[0].replace(/\s+/g, "");
+    }
+  }
   const linkEl = card.querySelector('a[href*="/job_detail/"]') || card.querySelector("a[href]");
   const href = linkEl ? String(linkEl.href || "") : "";
   const idMatch = href.match(/job_detail\/([^.?]+)\.html/);
   const title = text(".job-name") || text("[class*='job-name']") || text("a");
-  const salary = text(".job-salary") || text("[class*='salary']");
   const company = text(".company-name") || text("[class*='company-name']") ||
     text(".company-info") || text("[class*='company']");
   const job_id = idMatch ? idMatch[1] : (title + "|" + salary);
@@ -57,13 +74,13 @@
   card.click();
   await sleep(1600);
 
-  let jd = "";
+  let raw = "";
   for (const sel of DETAIL_SELECTORS) {
     const el = document.querySelector(sel);
     const t = el ? String(el.innerText || "").trim() : "";
-    if (t.length > jd.length) jd = t;
+    if (t.length > raw.length) raw = t;
   }
-  if (!jd) {
+  if (!raw) {
     const parts = [];
     for (const sel of DETAIL_FALLBACK) {
       document.querySelectorAll(sel).forEach((el) => {
@@ -72,13 +89,33 @@
       });
       if (parts.length) break;
     }
-    jd = parts.join("\n");
+    raw = parts.join("\n");
   }
 
-  // 城市:详情区顶部那行(实测比列表卡片准)
-  let city = "";
-  const area = document.querySelector(".job-area, .job-primary .location, .info-location");
-  if (area) city = String(area.innerText || "").replace(/\s+/g, "").trim();
+  // 详情面板里混着大量非描述内容(实测):
+  //   前段:「想要什么工作 / 添加求职意向 / 元 / 长沙 / 3-5年 / 本科」
+  //   中段:「收藏 / 立即沟通 / 举报 / 微信扫码分享」
+  //   然后才是「职位描述」正文
+  // 整块塞进描述会让岗位详情看起来像一坨菜单。这里从「职位描述」锚点起截取,
+  // 并在遇到按钮/公司信息行时截断。
+  const NOISE_STOP = /^(收藏|立即沟通|举报|微信扫码分享|分享|下载APP|我要沟通|相关职位|公司信息|工作地址|附近公司|免责声明)$/;
+  const ANCHOR = /^(职位描述|岗位职责|工作内容|职位介绍)$/;
+  const lines = raw.split("\n").map((s) => s.trim()).filter(Boolean);
+  let a = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (ANCHOR.test(lines[i])) { a = i; break; }
+  }
+  const body = a >= 0 ? lines.slice(a + 1) : lines;
+  const kept = [];
+  for (const l of body) {
+    if (kept.length >= 3 && NOISE_STOP.test(l)) break;
+    kept.push(l);
+  }
+  const jd = (a >= 0 ? "职位描述\n" : "") + kept.join("\n");
+  if (!city) {
+    const area = document.querySelector(".job-area, .job-primary .location, .info-location");
+    if (area) city = clean(area.innerText).replace(/[·\-].*$/, "");
+  }
 
   return {
     ok: true, total, index: idx, job_id, title, salary, company, city,
