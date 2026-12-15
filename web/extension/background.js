@@ -375,7 +375,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
 
 const ALIASES = {
   job_id: ["encryptJobId", "jobId", "id", "positionId"],
-  title: ["jobName", "title", "positionName", "jobTitle"],
+  // 去掉 "title" 这类通用键:实测它会把页面标题
+  // 「「长沙招聘」-2026年长沙人才招聘信息 - BOSS直聘」当成岗位名入库,
+  // 产生一条缺薪资缺地点的垃圾记录
+  title: ["jobName", "jobTitle", "positionName", "jobNameG", "dJobName"],
   salary: ["salaryDesc", "salary", "salaryStr", "wage"],
   company: ["brandName", "companyName", "company", "orgName"],
   city: ["cityName", "city", "workCity"],
@@ -559,7 +562,8 @@ async function sendDiag() {
           desc: has("desc"),
         },
         harvest: arm ? { rounds: arm.harvested || 0, enriched: arm.enriched || 0,
-                         detailCount: arm.detailCount || 0, inject: arm.inject || null } : {},
+                         detailCount: arm.detailCount || 0, inject: arm.inject || null,
+                         log: arm.harvestLog || null, err: arm.lastHarvestError || null } : {},
       }),
     });
   } catch (e) { /* 诊断失败不影响采集 */ }
@@ -577,10 +581,19 @@ let enriching = false;
 
 async function harvestOne(tabId, index) {
   try {
+    // 关键:chrome.scripting.executeScript 的 `args` **只对 `func` 生效,
+    // 和 `files` 一起用会直接报错**。上一版就栽在这里:每次注入都抛异常,
+    // completeRecords 第一轮就 break,诊断里 harvest.rounds 恒为 0,
+    // 16 条记录的职位描述一条都没补上(而手工注入 harvest.js 实测能取到 680 字)。
+    // 改成两步:先用 func+args 把参数写进页面全局,再注入 harvest.js 读它。
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (i) => { globalThis.__jpOpts = { index: i }; },
+      args: [index],
+    });
     const [res] = await chrome.scripting.executeScript({
       target: { tabId },
       files: ["harvest.js"],
-      args: [{ index }],
     });
     return (res && res.result) || { ok: false, reason: "无返回" };
   } catch (e) {
@@ -606,20 +619,28 @@ function missingOf(rec) {
 function mergeHarvest(h) {
   // 把 harvest 读到的字段补进对应记录:缺什么补什么,
   // 不覆盖列表接口已有的明文薪资(接口的比 DOM 可靠)。
+  //
+  // 匹配按三档降级。实测只认 job_id / 标题+公司 时 16 条只补上 1 条:
+  // 卡片里的公司名经常读不到,不能因为公司为空就整条对不上号。
   if (!h) return 0;
+  const norm = (s) => String(s || "").replace(/\s+/g, "").toLowerCase();
   const idKey = h.job_id ? `id:${h.job_id}` : "";
-  const tcKey = `tc:${h.title || ""}|${h.company || ""}`;
+  const tcKey = h.title ? `tc:${norm(h.title)}|${norm(h.company)}` : "";
+  const tKey = h.title ? `t:${norm(h.title)}` : "";
   let hit = 0;
   for (const rec of buffer) {
     const recId = rec.job_id ? `id:${rec.job_id}` : "";
-    const recTc = `tc:${rec.title || ""}|${rec.company || ""}`;
-    if (!((idKey && recId === idKey) || recTc === tcKey)) continue;
+    const recTc = rec.title ? `tc:${norm(rec.title)}|${norm(rec.company)}` : "";
+    const recT = rec.title ? `t:${norm(rec.title)}` : "";
+    const matched = (idKey && recId === idKey) || (tcKey && recTc === tcKey)
+      || (tKey && recT === tKey);
+    if (!matched) continue;
     let touched = false;
     if (!rec.title && h.title) { rec.title = h.title; touched = true; }
     if (!rec.salary && h.salary) { rec.salary = h.salary; touched = true; }
     if (!rec.city && h.city) { rec.city = h.city; touched = true; }
     if (!rec.company && h.company) { rec.company = h.company; touched = true; }
-    if (!rec.desc && h.jd) { rec.desc = h.jd; touched = true; }
+    if (!rec.desc && h.jd && h.jd.length >= 20) { rec.desc = h.jd; touched = true; }
     if (touched) hit += 1;
   }
   return hit;
@@ -630,16 +651,36 @@ async function completeRecords() {
   if (!buffer.some((rec) => missingOf(rec).length)) return 0;
   enriching = true;
   let fixed = 0;
+  let tried = 0;
+  let cards = 0;
   try {
-    for (let i = 0; i < HARVEST_MAX; i++) {
+    // 每轮只点 10 张并记游标:MV3 service worker 单次事件有存活上限,
+    // 一口气跑 40 张(每张约 2 秒)会被中途回收,变成"补了一半就停"。
+    // 剩下的交给下一次 alarm / 打开弹窗接着做。
+    const start = arm.cursor || 0;
+    for (let i = start; i < start + 10; i++) {
       if (!arm) break;
+      tried += 1;
       const h = await harvestOne(arm.tabId, i);
-      if (!h || !h.ok || h.done) break;
+      if (!h) break;
+      if (!h.ok) { arm.lastHarvestError = h.error || h.reason || "注入失败"; break; }
+      cards = h.total || cards;
+      if (h.done) { arm.cursor = 0; break; }
       fixed += mergeHarvest(h);
-      if (arm) arm.harvested = (arm.harvested || 0) + 1;
+      arm.cursor = i + 1;
       if (!buffer.some((rec) => missingOf(rec).length)) break;
     }
-    if (arm) arm.enriched = (arm.enriched || 0) + fixed;
+    if (arm) {
+      if (cards && arm.cursor >= cards) arm.cursor = 0;
+      arm.enriched = (arm.enriched || 0) + fixed;
+      arm.harvested = (arm.harvested || 0) + tried;
+      // 诊断:下一轮我能直接从服务器看到扫了几张、补了几条、卡在哪
+      arm.harvestLog = {
+        tried, cards, filled: fixed, cursor: arm.cursor || 0,
+        stillMissing: buffer.filter((r) => missingOf(r).length).length,
+        lastError: arm.lastHarvestError || null,
+      };
+    }
     await persist();
     return fixed;
   } finally {
