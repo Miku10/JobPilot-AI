@@ -172,7 +172,7 @@ const ARM_TTL_MS = 30 * 60 * 1000;   // 旁听最长 30 分钟,超时自动收
 // 约束:只对 zhipin/zhaopin/yupao 生效(manifest 的 matches 也是这些);
 // 没有岗位页打开时自动收口,不后台常驻。
 const AUTO_KEY = "jp_auto_listen";
-const AUTO_HARVEST_MAX = 12;   // 自动模式下每次页面加载最多点开 12 张卡片补字段
+const AUTO_HARVEST_MAX = 20;   // 自动模式下每轮最多点开 20 张卡片补字段
 let autoListen = true;         // 默认开启
 let autoHarvestTimer = null;
 
@@ -780,9 +780,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // 弹窗打开时调用:补注入 + 等心跳回传。用户不用刷新页面也能恢复。
       const injected = msg.tabId ? await ensureInjected(msg.tabId) : [];
       await new Promise((r) => setTimeout(r, 500));
+      // 顺带推进一次:补齐缺字段的记录并把齐全的推上去。
+      // 否则会出现"已缓冲 10 条 · 已入库 0 条"一直不动,要等 1 分钟定时器。
+      try {
+        await completeRecords();
+        if (buffer.length) await flush();
+      } catch (e) { /* 忽略,不影响诊断信息返回 */ }
       await persist();
       sendResponse({ ok: true, injected, armed: !!arm, seen,
                      buffered: buffer.length, count: arm ? arm.count : 0,
+                     auto: autoListen,
+                     incomplete: arm ? (arm.incomplete || []) : [],
                      error: arm && (arm.error || arm.lastError),
                      platform: arm && arm.platform, siteName: arm && arm.siteName });
       return;

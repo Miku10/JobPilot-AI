@@ -237,6 +237,30 @@ function main() {
   check("check 动作返回当前详情标题", !!(chk && chk.detailTitle), JSON.stringify(chk));
   check("check 动作报告描述字数", chk && typeof chk.detailDescLen === "number", JSON.stringify(chk));
 
+  // 真实 BOSS 形态(用户截图):详情容器 633 字,但开头是菜单文字,
+  // "职位描述"锚点在中间。上一版要求文本以标题开头 → 被判成 0 字。
+  const NOISY = {
+    tag: "div",
+    kids: [
+      { tag: "div", cls: "job-banner", kids: [
+        { tag: "span", cls: "name", text: "IT运维工程师" },
+        { tag: "span", cls: "salary", text: "8-11K" },
+      ] },
+      { tag: "div", cls: "job-detail-box", kids: [
+        { tag: "div", text: "想要什么工作\n添加后将推荐出准确职位\n添加求职意向\nIT运维工程师\n元\n长沙\n3-5年\n本科\n收藏\n立即沟通\n举报\n微信扫码分享" },
+        { tag: "div", cls: "job-sec-text", text: "职位描述\n负责桌面运维、服务器巡检与故障处置,保障办公系统稳定运行。" },
+      ] },
+    ],
+  };
+  const noisy = makeSandbox(NOISY, "https://www.zhipin.com/job_detail/noisy.html").result;
+  console.log(`       噪声详情区: 容器字数=${noisy.scopeLen} 描述字数=${noisy.descLen}`);
+  check("详情区开头是菜单文字时仍能取到描述(不再判 0 字)",
+    (noisy.descLen || 0) > 20, `descLen=${noisy.descLen}`);
+  check("描述从「职位描述」锚点起,不含菜单噪声",
+    !(noisy.fields.description_text || "").includes("添加求职意向")
+      && (noisy.fields.description_text || "").includes("桌面运维"),
+    String(noisy.fields.description_text).slice(0, 60));
+
   const beyond = makeSandbox(SPLIT, "https://www.zhipin.com/web/geek/job?query=ai",
                              { action: "open", index: 99 }).result;
   check("超出范围不点击", beyond && beyond.opened === false, JSON.stringify(beyond));

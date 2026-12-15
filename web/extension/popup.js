@@ -151,6 +151,11 @@ async function refreshArm() {
         + st.incomplete.slice(0, 3).map((x) => `${escapeHtml(x.title)}(缺${x.missing.join("/")})`).join(";")
         + `</span><br><span class="hint">在页面上手动点开这些岗位,插件会补上并自动推送。</span>`;
     }
+    // 「缓冲 10 条 · 入库 0 条」这种停滞必须说明原因,否则用户只能干等
+    if ((st.buffered || 0) > 0 && (st.count || 0) === 0) {
+      line += `<br><span class="hint">缓冲 ${st.buffered} 条还没推上去,是因为它们缺四字段之一`
+        + `(多半是职位描述)。插件正在逐张点开卡片补;你也可以在页面上点几个岗位,补全后会自动推送。</span>`;
+    }
     $("armState").innerHTML = line;
   } else {
     $("armState").innerHTML = autoOn

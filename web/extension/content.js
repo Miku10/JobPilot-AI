@@ -134,24 +134,55 @@
   };
 
   const pickDescription = () => {
+    const ANCHOR = /(职位描述|岗位职责|工作内容|职位介绍|岗位描述)/;
+    // 按钮行是整行匹配;公司信息/工作地址这类可能带尾巴(如「公司信息 不需要融资 100-499人」),
+    // 所以按包含判断
+    const STOP_EXACT = /^(收藏|立即沟通|举报|微信扫码分享|分享|下载APP|我要沟通|相关职位)$/;
+    const STOP_HAS = /(公司信息|公司简介|工作地址|联系地址|免责声明|附近公司|相似职位)/;
+
+    // 从锚点处切出正文,并在按钮行截断
+    const sliceFrom = (t) => {
+      const lines = String(t || "").split("\n").map((s) => s.trim()).filter(Boolean);
+      const i = lines.findIndex((l) => l.length <= 14 && ANCHOR.test(l));
+      const body = i >= 0 ? lines.slice(i + 1) : lines;
+      const kept = [];
+      for (const l of body) {
+        if (kept.length >= 3 && (STOP_EXACT.test(l) || (STOP_HAS.test(l) && l.length <= 40))) break;
+        kept.push(l);
+      }
+      return { text: kept.join("\n"), anchored: i >= 0 };
+    };
+
     const found = [];
+    // 1) 显式的描述容器:整块文本直接算候选(不要求标题开头)
     for (const sel of DESC_SELECTORS) {
       document.querySelectorAll(sel).forEach((el) => {
-        const t = trimToStop((el.innerText || "").trim());
-        if (t.length >= 60) found.push(t);
+        const t = String(el.innerText || "").trim();
+        if (t.length >= 20) found.push(t);
       });
     }
+    // 2) 全页扫描:只要**前 400 字内出现锚点**就算候选。
+    //    实测 BOSS 详情容器开头是「想要什么工作 / 添加求职意向 / 元 / 长沙 / 3-5年」
+    //    这类菜单文字,锚点在中间 —— 上一版要求"以标题开头",
+    //    结果 633 字的容器被判成 0 字(用户截图里正是这个)。
     document.querySelectorAll("div,section,article").forEach((el) => {
-      const t = (el.innerText || "").trim();
-      if (t.length < 60 || t.length > 20000) return;
-      if (!DESC_HEAD_RE.test(t.slice(0, 40))) return;
-      found.push(trimToStop(t));
+      const t = String(el.innerText || "").trim();
+      if (t.length < 40 || t.length > 20000) return;
+      if (!ANCHOR.test(t.slice(0, 400))) return;
+      found.push(t);
     });
     if (!found.length) return "";
-    // 取"包含最多实质内容"的那段:优先有 3 条以上编号项/长句的那段
-    const score = (t) => t.length + (t.match(/\d+[、.．]/g) || []).length * 40;
-    found.sort((a, b) => score(b) - score(a));
-    return found[0].slice(0, 8000);
+
+    const scored = found.map((t) => {
+      const s = sliceFrom(t);
+      return {
+        body: s.text, anchored: s.anchored,
+        score: s.text.length + (s.text.match(/\d+[、.．]/g) || []).length * 40,
+      };
+    }).filter((x) => x.body.length >= 20);
+    if (!scored.length) return "";
+    scored.sort((a, b) => (Number(b.anchored) - Number(a.anchored)) || (b.score - a.score));
+    return scored[0].body.slice(0, 8000);
   };
 
   const description = pickDescription();
