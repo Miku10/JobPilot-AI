@@ -2004,3 +2004,32 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) {
 .resume-entry-body {
   font-size: 12.5px; line-height: 1.7; color: var(--content-2); white-space: pre-line;
 }
+
+/* ================= 岗位描述排版 ================= */
+/* 抓来的是整段纯文本,原来整块塞进等宽盒子读起来像日志。
+   这里按"标签 + 小标题 + 列表"分层,正文 12.5px / 1.75 行高。 */
+.jd-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.jd-body { font-size: 12.5px; line-height: 1.75; color: var(--content-2); }
+.jd-head {
+  margin: 14px 0 6px; font-size: 12.5px; font-weight: 800; color: var(--content);
+  letter-spacing: .01em;
+}
+.jd-body > .jd-head:first-child { margin-top: 0; }
+.jd-list { margin: 4px 0 8px; padding-left: 18px; }
+.jd-list li { font-size: 12.5px; line-height: 1.75; color: var(--content-2); margin-bottom: 4px; }
+.jd-list li::marker { color: var(--content-3); }
+.jd-p { margin: 0 0 6px; font-size: 12.5px; line-height: 1.75; color: var(--content-2); }
+.jd-p:last-child { margin-bottom: 0; }
+@media (max-width: 760px) {
+  .jd-body, .jd-list li, .jd-p { font-size: 12px; }
+}
+
+/* 单行多字段(如「招聘人数:18人|联系人:杨先生」)拆成键值行 */
+.jd-kvs { display: grid; gap: 6px; margin: 4px 0 8px; }
+.jd-kv { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 8px; align-items: start; }
+.jd-kv b { font-size: 12px; font-weight: 700; color: var(--content-3); }
+.jd-kv span { font-size: 12.5px; line-height: 1.7; color: var(--content-2); word-break: break-word; }
+@media (max-width: 760px) {
+  .jd-kv { grid-template-columns: 64px minmax(0, 1fr); }
+  .jd-kv b, .jd-kv span { font-size: 11.5px; }
+}

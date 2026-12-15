@@ -520,6 +520,77 @@ async function renderDashboard() {
   bindNavLinks(body);
 }
 
+// ---------- 岗位描述排版 ----------
+// 抓来的是整段纯文本:顶部一排技能标签 → 【岗位职责】→ 1、/①② 编号项 → - 子项。
+// 之前整段塞进等宽盒子里,读起来像日志。这里渲染成:标签 + 小标题 + 有序/无序列表。
+const JD_HEAD_RE = /^【?(岗位职责|工作职责|职位描述|任职要求|任职资格|职位要求|岗位要求|职责描述|任职条件|工作内容|加分项|优先条件|我们提供|福利待遇|岗位亮点|岗位信息|其他信息)】?\s*[:：]?$/;
+const JD_NUM_RE = /^(\d{1,2})\s*[、.．)）]\s*(.+)$/;
+const JD_CIRCLE_RE = /^([①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮])\s*(.+)$/;
+const JD_BULLET_RE = /^[-•·*—]\s*(.+)$/;
+
+function renderJdHtml(text) {
+  const lines = String(text || "").split("\n").map((s) => s.trim()).filter(Boolean);
+  if (!lines.length) return '<p class="note">没有抓到岗位描述正文。</p>';
+
+  // 顶部连续短行、无句读 → 技能标签(整段第一行往往是"网络运维 / Docker / …")
+  // 注意排除小节标题:"岗位职责"本身也是短行无标点,不排除就会被当成技能标签,
+  // 标题就永远不会渲染出来(实测第一条断言就是这么挂的)
+  const isTagLine = (l) => l.length <= 14 && !/[。，,；;:：]/.test(l) && !/^\d/.test(l)
+    && !JD_HEAD_RE.test(l);
+  let tagCount = 0;
+  while (tagCount < lines.length && tagCount < 14 && isTagLine(lines[tagCount])) tagCount += 1;
+  const tags = tagCount >= 2 ? lines.slice(0, tagCount) : [];
+  const body = lines.slice(tags.length ? tagCount : 0);
+
+  const html = [];
+  let list = null;
+  const flush = () => {
+    if (!list) return;
+    html.push(`<${list.type} class="jd-list">${list.items.join("")}</${list.type}>`);
+    list = null;
+  };
+  for (const ln of body) {
+    if (JD_HEAD_RE.test(ln)) {
+      flush();
+      html.push(`<h4 class="jd-head">${esc(ln.replace(/[【】]/g, "").replace(/[:：]\s*$/, ""))}</h4>`);
+      continue;
+    }
+    let m = ln.match(JD_NUM_RE) || ln.match(JD_CIRCLE_RE);
+    if (m) {
+      if (!list || list.type !== "ol") { flush(); list = { type: "ol", items: [] }; }
+      list.items.push(`<li>${esc(m[2])}</li>`);
+      continue;
+    }
+    m = ln.match(JD_BULLET_RE);
+    if (m) {
+      if (!list || list.type !== "ul") { flush(); list = { type: "ul", items: [] }; }
+      list.items.push(`<li>${esc(m[1])}</li>`);
+      continue;
+    }
+    // 公共服务类来源(中国公共招聘网)把多个字段挤在一行,用 | 分隔:
+    // 「职业分类:审计专业人员|招聘条件:…|招聘人数:18人|联系人:杨先生」
+    // 整段显示读不动,这里拆成键值行。
+    if ((ln.match(/[|｜]/g) || []).length >= 2) {
+      flush();
+      const parts = ln.split(/\s*[|｜]\s*/).map((s) => s.trim()).filter(Boolean);
+      const rows = parts.map((p) => {
+        const mm = p.match(/^([^:：]{2,12})\s*[:：]\s*(.+)$/);
+        return mm
+          ? `<div class="jd-kv"><b>${esc(mm[1])}</b><span>${esc(mm[2])}</span></div>`
+          : `<div class="jd-kv"><b></b><span>${esc(p)}</span></div>`;
+      });
+      html.push(`<div class="jd-kvs">${rows.join("")}</div>`);
+      continue;
+    }
+    flush();
+    html.push(`<p class="jd-p">${esc(ln)}</p>`);
+  }
+  flush();
+
+  return `${tags.length ? `<div class="jd-tags">${tags.map((t) => `<span class="tag gray">${esc(t)}</span>`).join("")}</div>` : ""}
+    <div class="jd-body">${html.join("")}</div>`;
+}
+
 function jobCardHtml(m, j) {
   const scoreCls = m.score_display >= 75 ? "" : m.score_display >= 55 ? "mid" : "fail";
   const company = j ? (j.company_name || "用工方未填写") : "";
@@ -720,7 +791,10 @@ window.openJobDetail = async function (jobId) {
       ${j.blue_collar_terms.settlement ? "结算: " + esc(j.blue_collar_terms.settlement) + "<br/>" : ""}
       ${j.blue_collar_terms.required_certificates ? "证书要求: " + esc(j.blue_collar_terms.required_certificates.join(", ")) : ""}
     </div></div>` : ""}
-    <div class="code-box" style="margin-bottom:var(--s3)"><strong style="color:var(--content)">岗位描述(来源原文)</strong><div style="margin-top:6px">${esc(j.description_text)}</div></div>
+    <div class="code-box" style="margin-bottom:var(--s3)">
+      <strong style="color:var(--content)">岗位描述</strong>
+      <div style="margin-top:8px">${renderJdHtml(j.description_text)}</div>
+    </div>
     <div class="list-row"><span class="note">来源</span><span>${esc(srcInfo ? srcInfo.name : "未知")} · ${esc(captureLabel(j))} · 首次发现 ${fmtTime(j.first_seen_at)} · 最后核验 ${fmtTime(j.last_verified_at)}</span></div>
     ${j.source_url ? `<div class="list-row"><span class="note">原始链接</span><a class="text-link" href="${esc(j.source_url)}" target="_blank" rel="noopener noreferrer">打开来源 ↗</a></div>` : ""}
     <div id="matchBox" style="margin-top:var(--s3)">${matchHtml}</div>
@@ -2739,5 +2813,3 @@ window.draftReview = async function (draftId) {
     toast("已保存审核结果;外发仍需走审批流程"); closeModal(); renderPage("workshop");
   } catch (e) { toast(e.message); }
 };
-
-
