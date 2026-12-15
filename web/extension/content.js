@@ -119,8 +119,9 @@
   const DESC_HEAD_RE = /(职位描述|岗位职责|工作内容|职位介绍|岗位描述|Job Description)/;
   const DESC_STOP_RE = /(公司信息|公司简介|工作地址|联系地址|举报|免责声明|附近公司|相似职位)/;
   const DESC_SELECTORS = [
-    ".job-detail-text", ".job-sec-text", ".job-description", ".position-detail",
-    ".markdown-detail", ".job-agent-text", ".job-detail-box .text", ".detail-content",
+    ".job-detail-box", ".job-detail-text", ".job-sec-text", ".job-description",
+    ".position-detail", ".markdown-detail", ".job-agent-text", ".job-detail-box .text",
+    ".detail-content",
   ];
 
   const trimToStop = (t) => {
@@ -200,6 +201,7 @@
     return {
       boxLen: box.length,
       anchorAt: box.search(A),
+      picked: description.length,
       sample: box.replace(/\s+/g, " ").slice(0, 70),
     };
   })();

@@ -48,6 +48,10 @@ async function probe(tabId) {
   return { ok: true, host: res.host, siteName: siteNameFor(res.host), length: res.length,
            title: res.title, url: res.url, links: (res.links || []).length,
            scoped: !!res.scoped, scopeLen: res.scopeLen || 0,
+           // descLen / descDiag 必须透传:此前 probe 手工拼返回值时把它们漏掉了,
+           // 弹窗于是永远显示「职位描述:0 字」,而 content.js 实际可能已经取到 ——
+           // 这个假信号让我连续两轮去改本来已经正确的提取逻辑。
+           descLen: res.descLen || 0, descDiag: res.descDiag || null,
            candidates: res.candidates || [], fields: res.fields || {} };
 }
 
@@ -224,6 +228,11 @@ async function autoSync() {
     buffer = [];
     seen = freshSeen();
     await ensureInjected(tab.id);
+    // 必须重载一次:薪资和公司名在 BOSS 的 DOM 里是字体混淆/结构不稳定的,
+    // 只有列表接口 joblist.json 的响应是明文。而列表在插件接管之前就已经加载完了,
+    // 不重载就永远拦不到它 —— 实测三张卡片薪资全空,正是这个原因。
+    // 只在"首次接管这个标签页"时重载一次,之后翻页/点击都被动收集,不再刷页面。
+    try { await chrome.tabs.reload(tab.id, { bypassCache: true }); } catch (e) { /* 忽略 */ }
     await persist();
     // 页面加载后让列表先出来,再有界地补一轮四字段(不无脑狂点)
     if (autoHarvestTimer) clearTimeout(autoHarvestTimer);
