@@ -528,6 +528,43 @@ function schedulePersist() {
   }, 700);
 }
 
+// ── 自报诊断 ──
+// 目的:定位"四字段为什么拿不到"时不再依赖用户截图。
+// 只上报计数与字段是否存在的统计,不上报页面正文、不上报任何凭证。
+async function sendDiag() {
+  try {
+    const cfg = await getConfig();
+    if (!cfg.token) return;
+    const base = String(cfg.endpoint || "").replace(/\/+$/, "");
+    const all = buffer.slice(0, 60);
+    const has = (k) => all.filter((r) => String(r[k] || "").trim()).length;
+    await fetch(base + "/api/v1/capture/diag", {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=UTF-8" },
+      credentials: "omit",
+      body: JSON.stringify({
+        token: cfg.token,
+        platform: arm && arm.platform,
+        page_host: arm && arm.siteName,
+        seen,
+        buffered: buffer.length,
+        imported: arm ? (arm.count || 0) : 0,
+        incomplete: arm ? (arm.incomplete || []) : [],
+        fieldStats: {
+          total: all.length,
+          title: has("title"),
+          salary: has("salary"),
+          city: has("city"),
+          company: has("company"),
+          desc: has("desc"),
+        },
+        harvest: arm ? { rounds: arm.harvested || 0, enriched: arm.enriched || 0,
+                         detailCount: arm.detailCount || 0, inject: arm.inject || null } : {},
+      }),
+    });
+  } catch (e) { /* 诊断失败不影响采集 */ }
+}
+
 // ── 补职位描述:点开卡片后读详情面板(参考 JobCopilot 的已验证做法) ──
 // BOSS 的列表接口(joblist.json)不含职位描述。JobCopilot 的做法是
 // `card.click()` → 等 1.6s → 读 `.job-detail-box` 的整块 innerText。
@@ -815,6 +852,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (buffer.length) await flush();
       } catch (e) { /* 忽略,不影响诊断信息返回 */ }
       await persist();
+      if (arm) sendDiag();
       sendResponse({ ok: true, injected, armed: !!arm, seen,
                      buffered: buffer.length, count: arm ? arm.count : 0,
                      auto: autoListen,
@@ -872,6 +910,7 @@ try {
     // 岗位页都关掉时自动收口。
     await autoSync();
     if (buffer.length) await flush();
+    if (arm) await sendDiag();
   });
 } catch (e) { /* 无 alarms 权限时退回定时器 */ }
 setInterval(() => { if (buffer.length) flush(); }, 6000);

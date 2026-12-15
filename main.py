@@ -959,6 +959,52 @@ async def api_split(request: Request):
 
 
 @app.get("/api/v1/extension/download")
+# ---- 插件自报诊断:不需要用户截图,服务端就能看到拦截与字段完整性实况 ----
+@app.post("/api/v1/capture/diag")
+async def api_capture_diag(request: Request):
+    """插件上报一次运行快照(拦截计数 + 每条记录的字段完整情况)。
+
+    只收约定字段,不含任何页面正文/Cookie;写入 data/capture_diag.json 环形保留最近 20 条,
+    便于远程定位"为什么四字段拿不到",不必再靠用户截图猜。
+    """
+    import time as _t
+
+    try:
+        payload = json.loads((await request.body()).decode("utf-8", "replace") or "{}")
+        if not isinstance(payload, dict):
+            return _err(400, "BAD_JSON", "请求体必须是 JSON 对象")
+    except (ValueError, UnicodeDecodeError) as e:
+        return _err(400, "BAD_JSON", str(e))
+    if not hmac.compare_digest(str(payload.get("token") or ""),
+                               config.get_or_create_capture_token()):
+        return _err(401, "INVALID_TOKEN", "采集令牌无效")
+
+    snap = {
+        "at": database.utcnow(),
+        "platform": str(payload.get("platform") or "")[:20] or None,
+        "page_host": str(payload.get("page_host") or "")[:80] or None,
+        "seen": payload.get("seen") if isinstance(payload.get("seen"), dict) else {},
+        "buffered": int(payload.get("buffered") or 0),
+        "imported": int(payload.get("imported") or 0),
+        "incomplete": (payload.get("incomplete") or [])[:20],
+        "fieldStats": payload.get("fieldStats") if isinstance(payload.get("fieldStats"), dict) else {},
+        "harvest": payload.get("harvest") if isinstance(payload.get("harvest"), dict) else {},
+    }
+    path = config.DATA_DIR / "capture_diag.json"
+    try:
+        history = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+        if not isinstance(history, list):
+            history = []
+    except (OSError, json.JSONDecodeError):
+        history = []
+    history.append(snap)
+    try:
+        path.write_text(json.dumps(history[-20:], ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError as e:
+        return {"ok": False, "error": f"写入诊断文件失败: {type(e).__name__}"}
+    return {"ok": True, "kept": len(history[-20:]), "received_at": time.strftime("%H:%M:%S", _t.localtime())}
+
+
 def extension_download():
     """打包浏览器插件供下载(加载已解压的扩展程序即可用)。"""
     import io
