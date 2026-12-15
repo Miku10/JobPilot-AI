@@ -658,12 +658,21 @@ async function completeRecords() {
     // 一口气跑 40 张(每张约 2 秒)会被中途回收,变成"补了一半就停"。
     // 剩下的交给下一次 alarm / 打开弹窗接着做。
     const start = arm.cursor || 0;
+    let miss = 0;
     for (let i = start; i < start + 10; i++) {
       if (!arm) break;
       tried += 1;
       const h = await harvestOne(arm.tabId, i);
-      if (!h) break;
-      if (!h.ok) { arm.lastHarvestError = h.error || h.reason || "注入失败"; break; }
+      // 单张卡片取不到就跳过,不要中断整轮:
+      // 实测第 12 张返回"无返回"时直接 break,导致后面 3 条永远补不到描述
+      if (!h || !h.ok) {
+        miss += 1;
+        arm.lastHarvestError = (h && (h.error || h.reason)) || "注入失败";
+        arm.cursor = i + 1;
+        if (miss >= 3) break;          // 连续 3 张都失败才认为页面不可用
+        continue;
+      }
+      miss = 0;
       cards = h.total || cards;
       if (h.done) { arm.cursor = 0; break; }
       fixed += mergeHarvest(h);
