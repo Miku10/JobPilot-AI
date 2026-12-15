@@ -98,7 +98,11 @@
   //   然后才是「职位描述」正文
   // 整块塞进描述会让岗位详情看起来像一坨菜单。这里从「职位描述」锚点起截取,
   // 并在遇到按钮/公司信息行时截断。
-  const NOISE_STOP = /^(收藏|立即沟通|举报|微信扫码分享|分享|下载APP|我要沟通|相关职位|公司信息|工作地址|附近公司|免责声明)$/;
+  // UI 噪声行:实测这些会被当成岗位职责正文抓进去
+  // 「去App / 前往App / 与BOSS随时沟通 / 收藏 / 立即沟通 / 举报 / 微信扫码分享」
+  // 只对短行生效(<=24 字),避免误删正文里"沟通能力强"这类真实描述。
+  const NOISE_LINE = /^(去\s*App|去APP|前往\s*App|下载\s*App|下载BOSS直聘|与?BOSS随时沟通|BOSS随时沟通|立即沟通|继续沟通|我要沟通|微信扫码分享|扫码分享|分享|收藏|已收藏|举报|相关职位|查看更多.*|展开全部|收起|返回顶部)$/i;
+  const NOISE_STOP = /^(公司信息|公司简介|工作地址|联系地址|附近公司|相似职位|免责声明)$/;
   const ANCHOR = /^(职位描述|岗位职责|工作内容|职位介绍)$/;
   const lines = raw.split("\n").map((s) => s.trim()).filter(Boolean);
   let a = -1;
@@ -109,9 +113,11 @@
   const kept = [];
   for (const l of body) {
     if (kept.length >= 3 && NOISE_STOP.test(l)) break;
+    if (l.length <= 24 && NOISE_LINE.test(l)) continue;   // 跳过按钮/推广行
     kept.push(l);
   }
-  const jd = (a >= 0 ? "职位描述\n" : "") + kept.join("\n");
+  // 不再把"职位描述"这个标题本身写进正文(界面上已有标题)
+  const jd = kept.join("\n").trim();
   if (!city) {
     const area = document.querySelector(".job-area, .job-primary .location, .info-location");
     if (area) city = clean(area.innerText).replace(/[·\-].*$/, "");

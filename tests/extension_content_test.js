@@ -248,7 +248,7 @@ function main() {
       ] },
       { tag: "div", cls: "job-detail-box", kids: [
         { tag: "div", text: "想要什么工作\n添加后将推荐出准确职位\n添加求职意向\nIT运维工程师\n元\n长沙\n3-5年\n本科\n收藏\n立即沟通\n举报\n微信扫码分享" },
-        { tag: "div", cls: "job-sec-text", text: "职位描述\n负责桌面运维、服务器巡检与故障处置,保障办公系统稳定运行。" },
+        { tag: "div", cls: "job-sec-text", text: "职位描述\n负责桌面运维、服务器巡检与故障处置,保障办公系统稳定运行。\n去App\n与BOSS随时沟通\n前往App" },
       ] },
     ],
   };
@@ -260,6 +260,9 @@ function main() {
     !(noisy.fields.description_text || "").includes("添加求职意向")
       && (noisy.fields.description_text || "").includes("桌面运维"),
     String(noisy.fields.description_text).slice(0, 60));
+  check("不含按钮/推广行(去App / 与BOSS随时沟通 / 前往App)",
+    !/去App|前往App|与BOSS随时沟通/.test(noisy.fields.description_text || ""),
+    String(noisy.fields.description_text).slice(0, 120));
 
   const beyond = makeSandbox(SPLIT, "https://www.zhipin.com/web/geek/job?query=ai",
                              { action: "open", index: 99 }).result;

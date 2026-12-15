@@ -175,6 +175,34 @@ function check(name, cond, extra) {
   const empty = await run({ tag: "div", kids: [{ tag: "p", text: "无卡片" }] }, { index: 0 });
   check("没有卡片时给出原因", empty.r.ok === false && empty.r.total === 0, JSON.stringify(empty.r));
 
+  // 真实 BOSS 页面的噪声行(用户截图):按钮/推广文案被当成岗位职责抓进去
+  const NOISY = {
+    tag: "div",
+    kids: [
+      { tag: "ul", cls: "job-list-box", kids: [{ tag: "li", cls: "job-card-box", kids: [
+        { tag: "span", cls: "job-name", text: "运维工程师" },
+        { tag: "div", text: "长沙·岳麓区" },
+      ] }] },
+      { tag: "div", cls: "job-detail-box", text: [
+        "职位描述",
+        "工作职责：",
+        "1、负责客户现场部署与故障排查。",
+        "去App",
+        "与BOSS随时沟通",
+        "2、输出方案文档与复盘记录。",
+        "前往App",
+        "举报",
+      ].join("\n") },
+    ],
+  };
+  const noisy = await run(NOISY, { index: 0 });
+  const jd = String(noisy.r.jd || "");
+  check("噪声行被剔除(去App/前往App/与BOSS随时沟通)",
+    !/去App|前往App|与BOSS随时沟通|举报/.test(jd), JSON.stringify(jd.slice(0, 120)));
+  check("噪声剔除后正文仍完整",
+    jd.includes("负责客户现场部署") && jd.includes("输出方案文档与复盘"), JSON.stringify(jd.slice(0, 120)));
+  check("不再把「职位描述」标题写进正文", !jd.startsWith("职位描述"), JSON.stringify(jd.slice(0, 20)));
+
   console.log(`\n${passed} passed, ${failures.length} failed`);
   if (failures.length) {
     failures.forEach((f) => console.log("  - " + f));

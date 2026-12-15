@@ -138,7 +138,7 @@
     const ANCHOR = /(职位描述|岗位职责|工作内容|职位介绍|岗位描述)/;
     // 按钮行是整行匹配;公司信息/工作地址这类可能带尾巴(如「公司信息 不需要融资 100-499人」),
     // 所以按包含判断
-    const STOP_EXACT = /^(收藏|立即沟通|举报|微信扫码分享|分享|下载APP|我要沟通|相关职位)$/;
+    const STOP_EXACT = /^(去\s*App|去APP|前往\s*App|下载\s*App|下载BOSS直聘|与?BOSS随时沟通|BOSS随时沟通|收藏|已收藏|立即沟通|继续沟通|我要沟通|举报|微信扫码分享|扫码分享|分享|相关职位|查看更多.*|展开全部|收起|返回顶部)$/i;
     const STOP_HAS = /(公司信息|公司简介|工作地址|联系地址|免责声明|附近公司|相似职位)/;
 
     // 从锚点处切出正文,并在按钮行截断
@@ -148,7 +148,8 @@
       const body = i >= 0 ? lines.slice(i + 1) : lines;
       const kept = [];
       for (const l of body) {
-        if (kept.length >= 3 && (STOP_EXACT.test(l) || (STOP_HAS.test(l) && l.length <= 40))) break;
+        if (kept.length >= 3 && (STOP_HAS.test(l) && l.length <= 40)) break;
+        if (l.length <= 24 && STOP_EXACT.test(l)) continue;   // 跳过按钮/推广行
         kept.push(l);
       }
       return { text: kept.join("\n"), anchored: i >= 0 };
