@@ -175,6 +175,7 @@ def _split_exp_entries(lines):
     entries = []
     kind = "work"          # 未进入任何小节时的默认
     cur = None
+    pending_period = ""
     for line in lines:
         s = line.strip()
         if not s:
@@ -217,6 +218,15 @@ def _split_exp_entries(lines):
                 continue
             period = pm.group(1).strip()
             rest = (s[:pm.start()] + " " + s[pm.end():]).strip(" -–—|·	")
+            if not rest:
+                # 时间段独占一行:真实简历里很常见
+                #   2025.03 - 2026.05
+                #   巴西 TIM 项目 | 生产环境安全加固 | 系统集成交付工程师
+                # 此前会先造一条"只有时间段"的空条目,项目名再单独成一条,
+                # 结果简历上出现一串孤零零的日期(用户截图里就是这样)。
+                pending_period = period
+                cur = None
+                continue
             cur = {"kind": kind, "period": period, "org": "", "role": "", "details": []}
             om = _ORG_RE.search(rest)
             if om:
@@ -238,6 +248,12 @@ def _split_exp_entries(lines):
                 cur["role"] = s[:40]
             else:
                 cur["details"].append(s[:2000])
+        elif pending_period:
+            # 上一行只有时间段:用它建条目,当前行作为该条目的内容
+            cur = {"kind": kind, "period": pending_period, "org": "", "role": "", "details": []}
+            pending_period = ""
+            cur["details"].append(s[:2000])
+            entries.append(cur)
     for e in entries:
         e["details"] = e["details"][:40]
     return entries
