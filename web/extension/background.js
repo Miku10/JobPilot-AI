@@ -167,6 +167,105 @@ let hydrated = false;
 const STATE_KEY = "jp_collect_state";
 const ARM_TTL_MS = 30 * 60 * 1000;   // 旁听最长 30 分钟,超时自动收
 
+// ── 自动旁听 ──
+// 用户要求:打开对应岗位网页时才监听,自动同步推送,不需要手动点开始/结束。
+// 约束:只对 zhipin/zhaopin/yupao 生效(manifest 的 matches 也是这些);
+// 没有岗位页打开时自动收口,不后台常驻。
+const AUTO_KEY = "jp_auto_listen";
+const AUTO_HARVEST_MAX = 12;   // 自动模式下每次页面加载最多点开 12 张卡片补字段
+let autoListen = true;         // 默认开启
+let autoHarvestTimer = null;
+
+async function loadAuto() {
+  try {
+    const d = await chrome.storage.local.get(AUTO_KEY);
+    if (typeof d[AUTO_KEY] === "boolean") autoListen = d[AUTO_KEY];
+  } catch (e) { /* 用默认值 */ }
+}
+
+function hostOf(url) {
+  try { return new URL(url).hostname.toLowerCase(); } catch (e) { return ""; }
+}
+
+async function jobTabs() {
+  try {
+    const tabs = await chrome.tabs.query({});
+    return tabs.filter((t) => t.url && isJobUrl(t.url));
+  } catch (e) {
+    return [];
+  }
+}
+
+async function closeAutoSession() {
+  if (!arm) return;
+  try {
+    await completeRecords();
+    await flush();
+  } catch (e) { /* 忽略 */ }
+  arm = null;
+  buffer = [];
+  await persist();
+}
+
+async function autoSync() {
+  await loadAuto();
+  const tabs = await jobTabs();
+  if (!autoListen || !tabs.length) {
+    if (arm && arm.auto) await closeAutoSession();
+    return;
+  }
+  const current = arm && arm.auto ? tabs.find((t) => String(t.id) === String(arm.tabId)) : null;
+  const tab = current || tabs[0];
+  if (!arm || !arm.auto || String(arm.tabId) !== String(tab.id)) {
+    if (arm && arm.auto) await closeAutoSession();
+    const host = hostOf(tab.url);
+    arm = { platform: platformOf(host), siteName: siteNameFor(host),
+            started: Date.now(), count: 0, tabId: tab.id, auto: true };
+    buffer = [];
+    seen = freshSeen();
+    await ensureInjected(tab.id);
+    await persist();
+    // 页面加载后让列表先出来,再有界地补一轮四字段(不无脑狂点)
+    if (autoHarvestTimer) clearTimeout(autoHarvestTimer);
+    autoHarvestTimer = setTimeout(() => {
+      autoHarvestTimer = null;
+      harvestBounded(tab.id).catch(() => {});
+    }, 3000);
+  }
+  if (Date.now() - (arm.started || 0) > ARM_TTL_MS / 2) {
+    await closeAutoSession();
+    await autoSync();
+  }
+}
+
+async function harvestBounded(tabId) {
+  if (!arm || String(arm.tabId) !== String(tabId)) return 0;
+  let fixed = 0;
+  for (let i = 0; i < AUTO_HARVEST_MAX; i++) {
+    if (!arm) break;
+    const h = await harvestOne(tabId, i);
+    if (!h || !h.ok || h.done) break;
+    fixed += mergeHarvest(h);
+    if (!buffer.some((rec) => missingOf(rec).length)) break;
+  }
+  if (fixed) {
+    if (arm) arm.enriched = (arm.enriched || 0) + fixed;
+    await flush();          // 补齐即推送,不等用户点结束
+    await persist();
+  }
+  return fixed;
+}
+
+chrome.tabs.onRemoved.addListener(async () => {
+  await hydrate();
+  await autoSync();          // 最后一个岗位页关掉 → 自动收口并推送剩余
+});
+
+chrome.tabs.onActivated.addListener(async () => {
+  await hydrate();
+  await autoSync();
+});
+
 function freshSeen() {
   return { total: 0, hit: 0, matched: 0, jobs: 0, hooked: 0, relays: 0,
            hookedHref: "", lastUrl: "", lastAt: 0 };
@@ -252,11 +351,17 @@ async function ensureInjected(tabId) {
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (!info || info.status !== "complete") return;
   await hydrate();
-  if (!arm || !arm.tabId || String(arm.tabId) !== String(tabId)) return;
-  if (tab && tab.url && !isJobUrl(tab.url)) return;
-  const r = await ensureInjected(tabId);
-  arm.inject = r;
-  await persist();
+  // 自动旁听:用户打开岗位页就接管;非岗位页一律不动
+  await autoSync();
+  if (!arm || !arm.auto) {
+    if (!arm || !arm.tabId || String(arm.tabId) !== String(tabId)) return;
+    if (tab && tab.url && !isJobUrl(tab.url)) return;
+  }
+  if (arm && String(arm.tabId) === String(tabId)) {
+    const r = await ensureInjected(tabId);
+    arm.inject = r;
+    await persist();
+  }
 });
 
 const ALIASES = {
@@ -362,7 +467,20 @@ async function flush() {
   if (!buffer.length || !arm) return { sent: 0 };
   const cfg = await getConfig();
   if (!cfg.token) return { sent: 0, error: "还没配置采集令牌" };
-  const items = buffer.splice(0, buffer.length);
+  // 完整性闸门:职位名称/职位描述/薪资/工作地点 缺一不可。
+  // 缺字段的记录留在缓冲里等 harvest 补,不带着空值入库
+  // (用户明确要求:四个字段必须都拿到)。
+  const items = buffer.filter((rec) => !missingOf(rec).length);
+  const pending = buffer.filter((rec) => missingOf(rec).length);
+  buffer.length = 0;
+  buffer.push(...pending);
+  arm.incomplete = pending.slice(0, 20).map((rec) => ({
+    title: rec.title || "(无标题)", missing: missingOf(rec),
+  }));
+  if (!items.length) {
+    await persist();
+    return { sent: 0, incomplete: arm.incomplete };
+  }
   const base = String(cfg.endpoint || "").replace(/\/+$/, "");
   try {
     const r = await fetch(base + "/api/v1/capture/api", {
@@ -377,15 +495,15 @@ async function flush() {
       arm.count += (d.imported || d.collected) || 0;
       arm.lastError = null;
       await persist();
-      return { sent: items.length, imported: d.imported || 0 };
+      return { sent: items.length, imported: d.imported || 0, incomplete: arm.incomplete };
     }
     // 服务端拒绝(令牌错/字段不合规):数据放回,错误显示给用户,不再静默
-    buffer.unshift(...items);
+    buffer.push(...items);
     arm.lastError = `上报被拒 HTTP ${r.status}: ${String((d && d.message) || r.statusText).slice(0, 120)}`;
     await persist();
     return { sent: 0, error: arm.lastError };
   } catch (e) {
-    buffer.unshift(...items);
+    buffer.push(...items);
     arm.lastError = `连不上 ${base}(${String((e && e.message) || e).slice(0, 120)})`;
     await persist();
     return { sent: 0, error: arm.lastError };
@@ -401,59 +519,88 @@ function schedulePersist() {
   }, 700);
 }
 
-// ── 自动补职位描述 ──
-// BOSS 的列表接口(joblist.json)不含职位描述,描述只在点开详情后的
-// job/detail.json 里。旁听期间,后台逐张点开列表卡片,让页面自己去请求详情,
-// 拦截器收到后按 job_id 合并进缓冲记录。
-// 约束:只点页面上已渲染的卡片(不构造请求、不翻页抓取),每张间隔 1.6 秒,
-// 单轮最多 8 张,避免刷接口。
+// ── 补职位描述:点开卡片后读详情面板(参考 JobCopilot 的已验证做法) ──
+// BOSS 的列表接口(joblist.json)不含职位描述。JobCopilot 的做法是
+// `card.click()` → 等 1.6s → 读 `.job-detail-box` 的整块 innerText。
+// 我方上一版失败的原因不是"合成事件被拦",而是:
+//   1) 点的是卡片里的 <a href="/job_detail/…"> → 变成链接跳转,面板没切换;
+//   2) 读描述时要求文本以"职位描述"开头 → 350 字的详情容器被判成 0 字。
+// 现在由 harvest.js 一次完成"点卡片 + 读面板",每轮上限 40 张。
+const HARVEST_MAX = 40;
 let enriching = false;
-const DESC_GAP_MS = 1600;
 
-async function openCard(tabId, index) {
+async function harvestOne(tabId, index) {
   try {
     const [res] = await chrome.scripting.executeScript({
       target: { tabId },
-      files: ["content.js"],
-      args: [{ action: "open", index }],
+      files: ["harvest.js"],
+      args: [{ index }],
     });
-    return (res && res.result) || { ok: false };
+    return (res && res.result) || { ok: false, reason: "无返回" };
   } catch (e) {
-    return { ok: false, error: String((e && e.message) || e).slice(0, 120) };
+    return { ok: false, error: String((e && e.message) || e).slice(0, 140) };
   }
 }
 
-async function enrichDescriptions() {
-  if (enriching || !arm || !arm.tabId) return;
-  if (!buffer.some((rec) => !rec.desc && !getDetail(rec))) return;
+// 采集结果必须齐的四项(用户明确要求):职位名称、职位描述、薪资、工作地点
+const REQUIRED_FIELDS = {
+  title: "职位名称",
+  desc: "职位描述",
+  salary: "薪资",
+  city: "工作地点",
+};
+
+function missingOf(rec) {
+  if (!rec) return Object.values(REQUIRED_FIELDS);
+  return Object.keys(REQUIRED_FIELDS)
+    .filter((k) => !String(rec[k] == null ? "" : rec[k]).trim())
+    .map((k) => REQUIRED_FIELDS[k]);
+}
+
+function mergeHarvest(h) {
+  // 把 harvest 读到的字段补进对应记录:缺什么补什么,
+  // 不覆盖列表接口已有的明文薪资(接口的比 DOM 可靠)。
+  if (!h) return 0;
+  const idKey = h.job_id ? `id:${h.job_id}` : "";
+  const tcKey = `tc:${h.title || ""}|${h.company || ""}`;
+  let hit = 0;
+  for (const rec of buffer) {
+    const recId = rec.job_id ? `id:${rec.job_id}` : "";
+    const recTc = `tc:${rec.title || ""}|${rec.company || ""}`;
+    if (!((idKey && recId === idKey) || recTc === tcKey)) continue;
+    let touched = false;
+    if (!rec.title && h.title) { rec.title = h.title; touched = true; }
+    if (!rec.salary && h.salary) { rec.salary = h.salary; touched = true; }
+    if (!rec.city && h.city) { rec.city = h.city; touched = true; }
+    if (!rec.company && h.company) { rec.company = h.company; touched = true; }
+    if (!rec.desc && h.jd) { rec.desc = h.jd; touched = true; }
+    if (touched) hit += 1;
+  }
+  return hit;
+}
+
+async function completeRecords() {
+  if (enriching || !arm || !arm.tabId) return 0;
+  if (!buffer.some((rec) => missingOf(rec).length)) return 0;
   enriching = true;
-  let filled = 0;
+  let fixed = 0;
   try {
-    const probe = await openCard(arm.tabId, 0);
-    const total = Math.min((probe && probe.total) || 0, 60);
-    // 覆盖页面上全部卡片。此前只处理前 8 张,其余岗位描述永远是空的。
-    for (let i = 0; i < total; i++) {
+    for (let i = 0; i < HARVEST_MAX; i++) {
       if (!arm) break;
-      const sizeBefore = details.size + detailsByKey.size;
-      const opened = await openCard(arm.tabId, i);
-      if (opened && opened.ok) arm.lastOpen = { title: opened.title, company: opened.company, job_id: opened.job_id };
-      await new Promise((r) => setTimeout(r, DESC_GAP_MS));
-      if ((details.size + detailsByKey.size) <= sizeBefore) continue;
-      filled += 1;
-      // 关联在 handleEvent 里完成(那里才知道"刚点开的是哪张卡片"),
-      // 这里只统计是否真的拿到了新描述
-      filled += 1;
+      const h = await harvestOne(arm.tabId, i);
+      if (!h || !h.ok || h.done) break;
+      fixed += mergeHarvest(h);
+      if (arm) arm.harvested = (arm.harvested || 0) + 1;
+      if (!buffer.some((rec) => missingOf(rec).length)) break;
     }
-    for (const rec of buffer) {
-      const d = !rec.desc && getDetail(rec);
-      if (d && d.desc) rec.desc = d.desc;
-    }
-    if (arm) arm.enriched = (arm.enriched || 0) + filled;
+    if (arm) arm.enriched = (arm.enriched || 0) + fixed;
     await persist();
+    return fixed;
   } finally {
     enriching = false;
   }
 }
+
 let lastDetail = null;
 let details = new Map();
 // 按 "岗位标题|公司" 兜底匹配:列表接口的 job_id 与详情接口的 id 不保证一致
@@ -513,6 +660,21 @@ function detailFrom(recs, pageUrl) {
   return recs.length === 1 ? recs[0] : null;
 }
 
+function pickJobId(obj) {
+  let id = "";
+  (function walk(node, depth) {
+    if (id || depth > 5 || !node || typeof node !== "object") return;
+    if (Array.isArray(node)) { node.slice(0, 10).forEach((v) => walk(v, depth + 1)); return; }
+    for (const k of ["encryptJobId", "jobId", "positionId", "jobNumber"]) {
+      const v = node[k];
+      if (typeof v === "string" && v) { id = v; return; }
+      if (typeof v === "number") { id = String(v); return; }
+    }
+    Object.values(node).forEach((v) => walk(v, depth + 1));
+  })(obj, 0);
+  return id;
+}
+
 function fieldShape(obj, depth) {
   // 只报字段名与类型/长度,不报内容:用于定位详情接口的真实字段名
   if (depth > 3 || !obj || typeof obj !== "object") return typeof obj;
@@ -551,20 +713,15 @@ function handleEvent(msg) {
     if (arm) arm.detailCount = (arm.detailCount || 0) + 1;
   }
   const recs = extractJobs(msg.json);
-  // 详情接口:响应里没有职位标题,extractJobs 会整条丢掉。单独处理,
-  // 把描述挂到"刚点开的那张卡片"上 —— 否则旁听时除了手动点过的那一个,
-  // 其余岗位描述全是空的。
+  // 详情接口:响应里常常没有职位标题字段,extractJobs 会整条丢掉。
+  // 这里单独取描述,按响应自带的 job id 存起来;主动补描述由 harvestOne 负责。
   if (/detail\.json/i.test(String(msg.url || ""))) {
-    const drecs = detailRecs(msg.json);
-    for (const d of drecs) {
-      const open = (arm && arm.lastOpen) || null;
-      if (open && open.title) {
-        detailsByKey.set(`tc:${open.title}|${open.company || ""}`, d);
-        d.title = open.title;
-      }
-      if (open && open.job_id) details.set(open.job_id, d);
+    for (const d of detailRecs(msg.json)) {
+      const id = pickJobId(msg.json);
+      if (id) details.set(id, d);
+      if (d.title) detailsByKey.set(`tc:${d.title}|${d.company || ""}`, d);
       lastDetail = { rec: d, page: msg.page, at: Date.now() };
-      if (arm) arm.enriched = (arm.enriched || 0) + 1;
+      if (arm && id) arm.enriched = (arm.enriched || 0) + 1;
     }
   }
   if (recs.length) { seen.matched += 1; seen.jobs += recs.length; }
@@ -580,8 +737,8 @@ function handleEvent(msg) {
     buffer.push(...recs);
     if (buffer.length >= 30) flush();
     else schedulePersist();
-    // 有记录缺描述就排队去点开详情补(不阻塞消息处理)
-    if (buffer.some((r) => r.job_id && !r.desc)) enrichDescriptions();
+    // 有记录缺字段就排队去点开详情补(不阻塞消息处理)
+    if (buffer.some((r) => missingOf(r).length)) completeRecords();
   } else {
     schedulePersist();
   }
@@ -592,7 +749,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
   // 本监听器只接管采集会话相关消息;其余(capture/probe)交给上面那个监听器。
   // 若在这里对未知类型也回一句,会把「采集当前页」的响应抢掉。
-  const mine = ["jp_evt", "api_payload", "arm", "disarm", "status", "ping"];
+  const mine = ["jp_evt", "api_payload", "arm", "disarm", "status", "ping", "auto"];
   if (!mine.includes(msg.type)) return;
   (async () => {
     await hydrate();
@@ -631,25 +788,36 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg.type === "disarm") {
-      // 先把缺描述的记录补齐再上报,否则结束旁听时描述还是空的
-      await enrichDescriptions();
+      // 先把缺字段的记录补齐再上报,否则结束旁听时描述/薪资/地点还是空的
+      const fixed = await completeRecords();
       const result = await flush();
       const c = arm ? arm.count : 0;
       const enriched = arm ? (arm.enriched || 0) : 0;
+      const incomplete = arm ? (arm.incomplete || []) : [];
       const err = arm && (arm.lastError || null);
       arm = null;
       buffer = [];
       await persist();
       await clearState();
       sendResponse({ ok: true, flushed: result.sent || 0, imported: c,
-                     enriched, error: err || result.error || null });
+                     enriched, fixed, incomplete,
+                     error: err || result.error || null });
       return;
     }
     if (msg.type === "status") {
       sendResponse({ ok: true, armed: !!arm, buffered: buffer.length, seen,
                      error: arm && (arm.error || arm.lastError),
                      platform: arm && arm.platform, siteName: arm && arm.siteName,
+                     auto: autoListen, autoArmed: !!(arm && arm.auto),
+                     incomplete: arm ? (arm.incomplete || []) : [],
                      count: arm ? arm.count : 0 });
+      return;
+    }
+    if (msg.type === "auto") {
+      autoListen = !!msg.enabled;
+      try { await chrome.storage.local.set({ [AUTO_KEY]: autoListen }); } catch (e) { /* 忽略 */ }
+      await autoSync();
+      sendResponse({ ok: true, auto: autoListen, armed: !!arm, buffered: buffer.length });
       return;
     }
   })().catch((e) => {
@@ -664,6 +832,9 @@ try {
   chrome.alarms.onAlarm.addListener(async (a) => {
     if (!a || a.name !== "jp-flush") return;
     await hydrate();
+    // 自动模式下:定时把已补齐的记录推上去(实时同步),
+    // 岗位页都关掉时自动收口。
+    await autoSync();
     if (buffer.length) await flush();
   });
 } catch (e) { /* 无 alarms 权限时退回定时器 */ }

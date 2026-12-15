@@ -169,3 +169,12 @@ input[type=range]{accent-color:#526cf5}
 .brand small{color:#5F6880;font-size:10.5px}
 .eyebrow{font-size:11.5px;color:#4557D8}
 .window-dot{background:#C9D2E4}
+/* 视觉 QA 实测仍不达标的三处:推广页匹配分 chip(2.7:1)、
+   循环卡片序号 01(1.99:1)、循环卡片正文(约 3:1)。
+   按 Apple HIG 正文 ≥4.5:1 修正,不靠"看着还行"。 */
+.score{color:#0A6F57;background:#e3f4ee}
+.float-card b{color:#0A6F57}
+.career-loop-card>span{color:#5F6880}
+.career-loop-card p{color:#55607A;font-size:11px}
+.preview-nav{color:#5F6880}
+.preview-url{color:#5F6880}

@@ -119,10 +119,13 @@ async function refreshArm() {
   const hooked = (s.hooked || 0) > 0;
   const relayed = (s.relays || 0) > 0;
   const injectErr = (injectInfo || []).filter((x) => x[1] !== "ok");
+  const autoOn = !!(st && st.auto);
+  // 主按钮现在只控制「自动同步」开关:打开岗位页就自动旁听并推送,
+  // 不需要用户手动点开始/结束(用户明确要求)。
+  btn.textContent = autoOn ? "自动同步:已开启(点击关闭)" : "自动同步:已关闭(点击开启)";
+  btn.className = autoOn ? "primary" : "ghost";
   if (st && st.armed) {
-    btn.textContent = "结束旁听并入库";
-    btn.className = "primary";
-    let line = `旁听中（${st.platform}）· 已缓冲 ${st.buffered || 0} 条 · 已入库 ${st.count || 0} 条`
+    let line = `已接管本页（${st.platform}）· 已缓冲 ${st.buffered || 0} 条 · 已入库 ${st.count || 0} 条`
       + `<br>钩子状态：拦截器${hooked ? "<b>已装上</b>" : "<b style=\"color:#b3261e\">未收到心跳</b>"}`
       + ` · 中继${relayed ? "已装上" : "<b style=\"color:#b3261e\">未收到</b>"}`
       + `<br>本页共看到 <b>${s.total || 0}</b> 个响应，命中岗位接口 <b>${s.hit || 0}</b> 个，解析出岗位 <b>${s.jobs || 0}</b> 条`
@@ -143,35 +146,28 @@ async function refreshArm() {
       line += `<details><summary>详情接口字段(诊断)</summary>`
         + `<pre style="white-space:pre-wrap;font-size:10px">${escapeHtml(JSON.stringify(s.detailShape, null, 1))}</pre></details>`;
     }
+    if ((st.incomplete || []).length) {
+      line += `<br><span style="color:#b3261e">${st.incomplete.length} 条缺字段(未推送):`
+        + st.incomplete.slice(0, 3).map((x) => `${escapeHtml(x.title)}(缺${x.missing.join("/")})`).join(";")
+        + `</span><br><span class="hint">在页面上手动点开这些岗位,插件会补上并自动推送。</span>`;
+    }
     $("armState").innerHTML = line;
   } else {
-    btn.textContent = "开始旁听本页接口（推荐）";
-    btn.className = "ghost";
+    $("armState").innerHTML = autoOn
+      ? "自动同步已开启。打开 BOSS/智联/鱼泡 的岗位页就会自动接管并推送,不用点任何按钮。"
+        + "<br>只在这些站点生效,其他网站不会监听。"
+      : "自动同步已关闭。点上面的按钮重新开启。";
   }
 }
 
 $("arm").onclick = async () => {
   const st = await chrome.runtime.sendMessage({ type: "status" });
-  if (st && st.armed) {
-    const r = await chrome.runtime.sendMessage({ type: "disarm" });
-    const err = r && r.error
-      ? `<div style="color:#b3261e">上报未成功:${escapeHtml(r.error)}</div>` : "";
-    const noDesc = r && r.flushed > 0 && !r.enriched
-      ? `<div style="color:#b3261e">自动点开卡片没有生效(详情响应 0 次),这批记录可能仍缺职位描述。`
-        + `请在页面上手动点开几个岗位再结束旁听。</div>` : "";
-    out(`<span class="ok">已结束旁听</span><div>本次上报 ${r && r.flushed || 0} 批,`
-      + `入库 ${r && r.imported || 0} 条,补到描述 ${r && r.enriched || 0} 条。岗位库稍后自动刷新。</div>${noDesc}${err}`);
-  } else {
-    const tab = await activeTab();
-    const host = (tab && tab.url || "").replace(/^https?:\/\//, "").split("/")[0];
-    let platform = "boss";
-    for (const [re, code] of PLATFORM_BY_HOST) if (re.test(host)) { platform = code; break; }
-    await chrome.runtime.sendMessage({ type: "arm", platform, tabId: tab && tab.id,
-                                       siteName: $("siteName").value.trim() });
-    out(`<span class="ok">已开始旁听，正在重载页面以装上钩子</span>`
-      + `<div>页面刷新后请<strong>等列表加载完</strong>，再点插件查看计数；`
-      + `需要时向下翻页，每页都会被动收集。</div>`);
-  }
+  const enabled = !(st && st.auto);
+  await chrome.runtime.sendMessage({ type: "auto", enabled });
+  out(enabled
+    ? `<span class="ok">自动同步已开启</span><div>打开岗位页就会自动接管并推送,不用点按钮;`
+      + `只对 BOSS/智联/鱼泡 生效。</div>`
+    : `<span class="ok">自动同步已关闭</span><div>已把采集到的记录推送完,之后不再监听网页。</div>`);
   refreshArm();
 };
 

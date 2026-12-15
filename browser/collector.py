@@ -237,6 +237,7 @@ def import_items(user_id: str, platform: str, items: list[dict], page_url: str) 
     source_id = src["id"]
     now = database.utcnow()
     imported, skipped, failed = 0, 0, 0
+    incomplete: list[dict] = []
 
     with database.tx(immediate=True) as tx:
         for rec in items:
@@ -244,6 +245,22 @@ def import_items(user_id: str, platform: str, items: list[dict], page_url: str) 
             company = (rec.get("company") or "").strip()[:120]
             city = job_service._normalize_city(rec.get("city")) if rec.get("city") else None
             if not title or not company:
+                skipped += 1
+                continue
+            # 四个字段必须齐全(用户明确要求):职位名称/职位描述/薪资/工作地点。
+            # 缺字段的记录不入库,而是回报缺什么 —— 带空值入库会让用户
+            # 在岗位详情里看到空白,比不入库更糟。
+            missing = []
+            if not title:
+                missing.append("职位名称")
+            if not (rec.get("desc") or "").strip():
+                missing.append("职位描述")
+            if not (rec.get("salary") or "").strip():
+                missing.append("薪资")
+            if not city:
+                missing.append("工作地点")
+            if missing:
+                incomplete.append({"title": title or "(无标题)", "missing": missing})
                 skipped += 1
                 continue
             salary = job_service.parse_salary_text(rec.get("salary"))
@@ -294,7 +311,10 @@ def import_items(user_id: str, platform: str, items: list[dict], page_url: str) 
                 ),
             )
             imported += 1
-    return {"imported": imported, "skipped": skipped, "failed": failed}
+    return {"imported": imported, "skipped": skipped, "failed": failed,
+            "incomplete": incomplete[:20],
+            "note": ("；".join(f"{x['title']} 缺 {'/'.join(x['missing'])}" for x in incomplete[:3])
+                     if incomplete else "")}
 
 
 def _looks_blue(rec: dict) -> bool:
