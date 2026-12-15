@@ -253,7 +253,12 @@ def import_items(user_id: str, platform: str, items: list[dict], page_url: str) 
             missing = []
             if not title:
                 missing.append("职位名称")
-            if not (rec.get("desc") or "").strip():
+            # 描述必须"像正文":只有一串技能标签(TypeScript/CSS/Vue…)不算描述。
+            # 实测详情面板还没渲染出职责时,抓到的就是这种标签块,入库后
+            # 岗位详情里只有几个词,看着像坏了。
+            desc_text = (rec.get("desc") or "").strip()
+            has_prose = any(len(ln.strip()) >= 15 for ln in desc_text.split("\n"))
+            if not desc_text or not has_prose:
                 missing.append("职位描述")
             if not (rec.get("salary") or "").strip():
                 missing.append("薪资")

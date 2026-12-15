@@ -538,8 +538,13 @@ function renderJdHtml(text) {
   // 避免把「薪资范围：面议」「一、核心技能要求」这类真实内容一起删掉
   // (上一版"一路丢到第一个结构性行"就误删过)。
   const JD_META_RE = /^(?:.{0,24}[·•].{0,16}|(?:刚刚|今日|本周|近期)?活跃|\d+(?:-\d+)?年(?:[、,，]?\s*(?:本科|大专|硕士|博士|中专|高中))?|本科|大专|硕士|博士|中专|高中|学历不限|\d+(?:-\d+)?人(?:以上)?|[^\s:：【】、。；;]{2,4})$/;
+  // 开头的技能标签块(TypeScript / CSS / Vue / 网络运维…)也一起丢掉:
+  // 短词、无标点、不是小节标题。遇到带「：」「【】」「、」或较长的行就停,
+  // 保证「薪资范围：面议」这类真实内容不被删。
+  const headNoise = (l) => !JD_HEAD_RE.test(l) && JD_META_RE.test(l)
+    || (l.length <= 14 && !/[:：【】、。；;]/.test(l) && !/^\d/.test(l) && !JD_HEAD_RE.test(l));
   let lead = 0;
-  while (lead < lines.length && lead < 15 && JD_META_RE.test(lines[lead])) lead += 1;
+  while (lead < lines.length && lead < 15 && headNoise(lines[lead])) lead += 1;
   if (lead) lines = lines.slice(lead);
 
   // 「4、」这种只有序号没有内容的行,和下一行合并,
