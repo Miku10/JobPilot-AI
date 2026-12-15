@@ -529,7 +529,12 @@ const JD_CIRCLE_RE = /^([①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮])\s*(.+)$
 const JD_BULLET_RE = /^[-•·*—]\s*(.+)$/;
 
 function renderJdHtml(text) {
-  let lines = String(text || "").split("\n").map((s) => s.trim()).filter(Boolean);
+  // 去掉零宽字符:BOSS 的正文里夹着 \u200b 之类,JS 的 trim() 不把它们当空白,
+  // 于是渲染成一串"看不见但占高度"的空段落(实测描述框顶部出现大片空白)。
+  const cleanText = String(text || "")
+    .replace(/[\u200b-\u200f\u2060\ufeff]/g, "")
+    .replace(/\r\n?/g, "\n");
+  let lines = cleanText.split("\n").map((s) => s.trim()).filter(Boolean);
   if (!lines.length) return '<p class="note">没有抓到岗位描述正文。</p>';
 
   // 去掉开头的招聘者卡片/标签元信息:

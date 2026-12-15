@@ -109,6 +109,14 @@ check("开头的招聘者/标签元信息被剔除",
   rh.slice(0, 160));
 check("剔除后职责正文仍完整", rh.includes("负责公司内部系统的日常维护与故障处理"), rh.slice(0, 160));
 
+// 用户截图:描述框顶部一大片空白 —— BOSS 正文里夹着 \u200b,
+// JS 的 trim() 不认它是空白,于是渲染成一串占高度但看不见的段落。
+const ZW = ["\u200b", "\u200b\u200b", "岗位职责", "1. 负责系统的日常维护;", "\u200b"].join("\n");
+const zh = renderJdHtml(ZW);
+check("零宽字符不产生空段落",
+  !/<p class="jd-p">(\s|\u200b)*<\/p>/.test(zh) && !zh.includes("\u200b"), JSON.stringify(zh.slice(0, 120)));
+check("零宽字符清掉后标题仍是标题", /class="jd-head">岗位职责</.test(zh), zh.slice(0, 120));
+
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length) {
   failures.forEach((f) => console.log("  - " + f));
