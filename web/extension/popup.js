@@ -28,6 +28,7 @@ async function initSite() {
       <b>详情区锁定:${r.scoped ? "是" : "否"}</b>(${r.scopeLen || 0} 字符)·
       <b>职位描述:${r.descLen || 0} 字</b><br/>
       读到的字段:标题 <code>${escapeHtml(f.title || "空")}</code> · 公司 <code>${escapeHtml(f.company_name || "空")}</code> · 薪资 <code>${escapeHtml(f.salary_text || "空")}</code> · 城市 <code>${escapeHtml(f.city || "空")}</code><br/>
+      ${r.descLen ? "" : `<div class="hint">描述取不到:${escapeHtml(JSON.stringify(r.descDiag || {}))}</div>`}
       <details><summary>选择器命中(诊断)</summary><pre style="white-space:pre-wrap;font-size:10.5px">${escapeHtml(cands || "无命中")}</pre></details>`);
   } else {
     out(`读不到此页:${escapeHtml((r && r.error) || "未知原因")}`);

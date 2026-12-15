@@ -187,6 +187,23 @@
 
   const description = pickDescription();
 
+  // 诊断:当描述为 0 字时,必须能看出是"没有详情容器"还是"锚点没命中"。
+  // 上一轮就是卡在只能看到 0,看不到原因。
+  const descDiag = (() => {
+    let box = "";
+    for (const sel of DESC_SELECTORS) {
+      const el = document.querySelector(sel);
+      const t = el ? String(el.innerText || "").trim() : "";
+      if (t.length > box.length) box = t;
+    }
+    const A = /(职位描述|岗位职责|工作内容|职位介绍|岗位描述)/;
+    return {
+      boxLen: box.length,
+      anchorAt: box.search(A),
+      sample: box.replace(/\s+/g, " ").slice(0, 70),
+    };
+  })();
+
   if (action === "check") {
     // 校验上一次点开是否真的切换了选中项。不校验就会"静默失败":
     // 看起来在补描述,实际一条都没换(实测 el.click() 就是这样)。
@@ -225,6 +242,7 @@
     scoped: !!scoped,          // 是否成功锁定详情区
     scopeLen: bestLen,
     descLen: description.length,   // 描述取到了多少字(0 = 没找到"职位描述"区)
+    descDiag,                       // 描述为 0 时的原因线索
     candidates,                // 每个候选选择器的命中数与最大文字量(诊断用)
     files: { url: location.href, docTitle: document.title || "" },
     fields,

@@ -153,6 +153,19 @@ const LIST_PAYLOAD = {
     const st2 = await send({ type: "status" });
     check("两条记录都进了缓冲", st2 && st2.buffered === 2, String(st2 && st2.buffered));
 
+    // 详情接口响应:没有 cityName / salaryDesc。
+    // 若当成新岗位入库,缓冲会多出一条永远缺字段的记录(实测就是这样卡住的),
+    // 所以它只能用来补已有记录的描述。
+    await send({ type: "jp_evt", kind: "resp", hit: true,
+                 url: "https://www.zhipin.com/wapi/zpgeek/job/detail.json?securityId=x",
+                 page: JOB_TAB.url,
+                 json: { code: 0, zpData: { jobInfo: {
+                   encryptJobId: "bad-2", jobName: "HRBP", brandName: "某智能科技",
+                   postDescription: "岗位职责：负责招聘全流程交付,含面试安排、入职跟进与离职访谈,输出人力数据周报。",
+                 } } } });
+    const st3 = await send({ type: "status" });
+    check("详情响应不会新增缓冲记录", st3 && st3.buffered === 2, String(st3 && st3.buffered));
+
     // 结束 → 补齐(harvest 桩返回无卡片)→ 上报
     const r = await send({ type: "disarm" });
     const body = posts.length ? posts[posts.length - 1].body : null;
@@ -161,10 +174,10 @@ const LIST_PAYLOAD = {
     check("上报记录带完整描述",
       !!(body && body.records[0].desc && body.records[0].desc.includes("深入洞察")),
       JSON.stringify(body && body.records[0] && String(body.records[0].desc).slice(0, 20)));
-    check("缺字段的记录被明确报出来",
+    check("缺字段的记录被明确报出来(描述已补,仍缺地点/薪资)",
       !!(r && r.incomplete && r.incomplete.length === 1
         && r.incomplete[0].title === "HRBP"
-        && r.incomplete[0].missing.includes("职位描述")
+        && !r.incomplete[0].missing.includes("职位描述")
         && r.incomplete[0].missing.includes("工作地点")),
       JSON.stringify(r && r.incomplete));
   }

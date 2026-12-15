@@ -713,16 +713,32 @@ function handleEvent(msg) {
     if (arm) arm.detailCount = (arm.detailCount || 0) + 1;
   }
   const recs = extractJobs(msg.json);
-  // 详情接口:响应里常常没有职位标题字段,extractJobs 会整条丢掉。
-  // 这里单独取描述,按响应自带的 job id 存起来;主动补描述由 harvestOne 负责。
+  // 详情接口(job/detail.json):**只用来补字段,不能当成新岗位入库**。
+  // 详情响应里没有 cityName / salaryDesc,一旦入库就永远缺「工作地点/薪资」,
+  // 被四字段闸门挡在缓冲里(实测:缓冲 2 条全部推不上去,就是这个问题),
+  // 而且会和列表接口那条同岗位重复。
   if (/detail\.json/i.test(String(msg.url || ""))) {
-    for (const d of detailRecs(msg.json)) {
-      const id = pickJobId(msg.json);
-      if (id) details.set(id, d);
-      if (d.title) detailsByKey.set(`tc:${d.title}|${d.company || ""}`, d);
-      lastDetail = { rec: d, page: msg.page, at: Date.now() };
-      if (arm && id) arm.enriched = (arm.enriched || 0) + 1;
+    const id = pickJobId(msg.json);
+    const pool = [...detailRecs(msg.json), ...recs.filter((r) => r.desc)];
+    for (const d of pool) {
+      const rec = Object.assign({}, d, { job_id: d.job_id || id });
+      if (rec.job_id) details.set(rec.job_id, rec);
+      if (rec.title) detailsByKey.set(`tc:${rec.title}|${rec.company || ""}`, rec);
+      if (rec.desc) {
+        lastDetail = { rec, page: msg.page, at: Date.now() };
+        if (arm) arm.enriched = (arm.enriched || 0) + 1;
+      }
     }
+    // 立刻回填到已有缓冲记录
+    let filled = 0;
+    for (const rec of buffer) {
+      if (rec.desc) continue;
+      const d = getDetail(rec);
+      if (d && d.desc) { rec.desc = d.desc; filled += 1; }
+    }
+    schedulePersist();
+    if (filled && buffer.some((r) => !missingOf(r).length)) flush();
+    return { ok: true, armed: !!arm, buffered: buffer.length, filled };
   }
   if (recs.length) { seen.matched += 1; seen.jobs += recs.length; }
   const detail = detailFrom(recs, msg.page);
@@ -734,7 +750,10 @@ function handleEvent(msg) {
       const d = getDetail(rec);
       if (d && d.desc) rec.desc = d.desc;
     }
-    buffer.push(...recs);
+    // 同一岗位只缓冲一次(按 job_id,其次按 标题|公司)
+    const have = new Set(buffer.map((r) => keyOf(r)));
+    const fresh = recs.filter((r) => !have.has(keyOf(r)));
+    buffer.push(...fresh);
     if (buffer.length >= 30) flush();
     else schedulePersist();
     // 有记录缺字段就排队去点开详情补(不阻塞消息处理)
