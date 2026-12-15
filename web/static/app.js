@@ -2660,17 +2660,40 @@ window.draftEdit = async function (draftId) {
 
 async function renderWorkshop() {
   const body = document.getElementById("pageBody");
-  const [facts, drafts, pipeline] = await Promise.all([
+  const [facts, drafts, pipeline, master, allJobs] = await Promise.all([
     api("GET", "/resume/facts"),
     api("GET", "/resume/drafts").catch(() => []),
     api("GET", "/resume/pipeline").catch(() => null),
+    api("GET", "/resume/master").catch(() => ({ content: "" })),
+    api("GET", "/jobs?limit=100").catch(() => []),
   ]);
   const statusTag = (k) => {
     const [text, tone] = LABELS.evidence_status[k] || [k, "gray"];
     return `<span class="tag ${tone}">${esc(text)}</span>`;
   };
   body.innerHTML = `
-    <div class="notice-box"><strong>真实性保护:</strong>只有已确认或明确标注为用户自述的事实可进入草稿;缺少证据或待核验的内容会被阻止。用户确认不等于第三方独立核验。</div>
+    <div class="master-layout">
+      <section class="card panel">
+        <div class="panel-head"><h3>主简历</h3>
+          <span class="micro" id="masterState">${master.updated_at ? "已保存 " + fmtTime(master.updated_at) : "尚未保存"}</span></div>
+        <p class="note" style="margin-bottom:8px">${esc(master.note || "这是你自己的主简历:直接改,点「保存主简历」。岗位变体都从它派生,不会改到这里。")}</p>
+        <textarea id="masterText" class="master-editor" spellcheck="false">${esc(master.content || "")}</textarea>
+        <div class="row-actions" style="margin-top:10px">
+          <button class="btn btn-primary btn-sm" id="masterSave">保存主简历</button>
+          <button class="btn btn-quiet btn-sm" id="masterCopy">复制全文</button>
+        </div>
+      </section>
+      <section class="card panel">
+        <div class="panel-head"><h3>岗位变体</h3><span class="micro">从主简历派生 · 可对比差异</span></div>
+        <div class="field"><label for="variantJob">目标岗位</label>
+          <select id="variantJob">${allJobs.filter((j) => j.status === "active").slice(0, 60)
+            .map((j) => `<option value="${j.id}">${esc(j.title)} · ${esc(j.company_name || "")}</option>`).join("")
+            || '<option value="">先去「岗位发现」采集岗位</option>'}</select></div>
+        <button class="btn btn-primary btn-sm" id="variantMake">生成变体并看差异</button>
+        <div id="variantBox" style="margin-top:12px"><p class="note">选一个岗位,点上面的按钮:会用主简历 + 与该岗位对应的已确认事实生成变体,并逐行标出新增/删除。</p></div>
+      </section>
+    </div>
+    <div class="notice-box"><strong>真实性保护:</strong>只有已确认或明确标注为用户自述的事实可进入变体;缺少证据或待核验的内容会被阻止。用户确认不等于第三方独立核验。</div>
     ${pipelineHtml(pipeline)}
     <div class="row-actions" style="margin-bottom:var(--s4)">
       <button class="btn btn-primary btn-sm" id="wfImportFacts">从简历导入事实</button>
@@ -2722,6 +2745,52 @@ async function renderWorkshop() {
           </div>`).join("") || '<div class="empty-state">暂无草稿。</div>'}
       </div>
     </div>`;
+  // ---- 主简历编辑 ----
+  const masterText = document.getElementById("masterText");
+  document.getElementById("masterSave").onclick = async () => {
+    try {
+      const r = await api("PUT", "/resume/master", { content: masterText.value, source: "manual" });
+      document.getElementById("masterState").textContent = `已保存 ${fmtTime(r.updated_at)}`;
+      toast(`主简历已保存(${r.chars} 字符)`);
+    } catch (e) { toast(e.message); }
+  };
+  document.getElementById("masterCopy").onclick = async () => {
+    const r = await copyTextSmart(masterText.value, "主简历已复制");
+    if (!r.ok && r.method !== "manual") toast("复制失败,已弹出可手动复制的文本框");
+  };
+
+  // ---- 岗位变体 ----
+  document.getElementById("variantMake").onclick = async (e) => {
+    const sel = document.getElementById("variantJob");
+    const box = document.getElementById("variantBox");
+    if (!sel || !sel.value) { toast("先去「岗位发现」采集岗位"); return; }
+    const btn = e.currentTarget;
+    btn.disabled = true; btn.textContent = "生成中…";
+    try {
+      const v = await api("POST", "/resume/variants", { job_id: sel.value });
+      const d = v.diff || {};
+      box.innerHTML = `
+        <div class="analysis-meta">
+          <span class="tag green">新增 ${(d.added || []).length} 行</span>
+          <span class="tag gray">删除 ${(d.removed || []).length} 行</span>
+          <span class="tag gray">保留 ${d.kept || 0} 行</span>
+        </div>
+        ${(d.added || []).length ? `<div class="jd-body"><h4 class="jd-head">变体新增</h4>
+          <ul class="jd-list">${d.added.map((l) => `<li>${esc(l)}</li>`).join("")}</ul></div>` : ""}
+        ${(d.removed || []).length ? `<div class="jd-body"><h4 class="jd-head">相对主简历删除</h4>
+          <ul class="jd-list">${d.removed.map((l) => `<li>${esc(l)}</li>`).join("")}</ul></div>` : ""}
+        <details class="resume-raw" open><summary>变体全文(可编辑)</summary>
+          <pre class="variant-text">${esc(v.content)}</pre>
+          <div class="row-actions" style="margin-top:8px">
+            <button class="btn btn-secondary btn-sm" onclick="draftEdit('${v.variant_id}')">在草稿编辑器里改</button>
+          </div>
+        </details>
+        <p class="note">${esc(v.note || "")}</p>`;
+      toast(`已生成「${v.job_title}」变体`);
+    } catch (err) { box.innerHTML = `<p class="note text-danger">${esc(err.message)}</p>`; }
+    finally { btn.disabled = false; btn.textContent = "生成变体并看差异"; }
+  };
+
   document.getElementById("wfImportFacts").onclick = () => importFactsFromResume();
   document.getElementById("wfNewFact").onclick = () => {
     openModal(`

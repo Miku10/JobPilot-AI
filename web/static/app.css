@@ -2033,3 +2033,29 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) {
   .jd-kv { grid-template-columns: 64px minmax(0, 1fr); }
   .jd-kv b, .jd-kv span { font-size: 11.5px; }
 }
+
+/* ================= 简历工坊:主简历 + 岗位变体 ================= */
+.master-layout {
+  display: grid; grid-template-columns: 1.15fr 0.85fr;
+  gap: var(--s4); margin-bottom: var(--s4); align-items: start;
+}
+.master-editor {
+  width: 100%; min-height: 420px; padding: 12px 14px;
+  border: 1px solid var(--line-strong); border-radius: var(--r-control);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px; line-height: 1.75; color: var(--content);
+  background: var(--surface); resize: vertical; box-sizing: border-box;
+}
+.master-editor:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-weak); }
+.variant-text {
+  white-space: pre-wrap; word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.7; color: var(--content-2);
+  max-height: 320px; overflow: auto; margin: 8px 0 0;
+  background: var(--surface-2); border: 1px solid var(--line);
+  border-radius: var(--r-control); padding: 10px 12px;
+}
+@media (max-width: 900px) {
+  .master-layout { grid-template-columns: 1fr; }
+  .master-editor { min-height: 300px; }
+}

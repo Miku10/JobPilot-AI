@@ -1361,6 +1361,29 @@ def api_resume_pipeline(request: Request):
     return resume_workshop_service.pipeline_status(user_id_from_request(request))
 
 
+@app.get("/api/v1/resume/master")
+def api_resume_master(request: Request):
+    """主简历(用户亲手编辑的那一份)。没有就用解析结果初始化一份。"""
+    return resume_workshop_service.master_document(user_id_from_request(request))
+
+
+@app.put("/api/v1/resume/master")
+async def api_resume_master_save(request: Request, payload: dict):
+    try:
+        return resume_workshop_service.save_master(user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.post("/api/v1/resume/variants")
+async def api_resume_variant(request: Request, payload: dict):
+    """从主简历派生岗位变体,并返回与主简历的行级差异。"""
+    try:
+        return resume_workshop_service.make_variant(user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
 @app.patch("/api/v1/resume/drafts/{draft_id}")
 async def api_draft_update(request: Request, draft_id: str, payload: dict):
     """草稿可编辑(此前只能重新生成)。"""

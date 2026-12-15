@@ -168,6 +168,172 @@ def tailor_draft(user_id: str, payload: dict) -> dict:
 
 
 def pipeline_status(user_id: str) -> dict:
+    """工坊依赖链自检(保留:主简历首次生成时仍需要它)。"""
+    return _pipeline_status(user_id)
+
+
+# ---------------------------------------------------------------- 主简历 & 岗位变体
+def _render_master_from_resume(user_id: str) -> str:
+    """把最新解析的简历渲染成可编辑的主简历文本(markdown 风格)。"""
+    from . import resume_service
+
+    latest = resume_service.latest_parsed(user_id)
+    if not latest:
+        return ""
+    vals = resume_service.field_values(latest)
+    lines: list[str] = []
+    name = str(vals.get("name") or "").strip()
+    role = str(vals.get("target_role") or "").strip()
+    if name:
+        lines.append(f"# {name}" + (f" · {role}" if role else ""))
+    elif role:
+        lines.append(f"# {role}")
+
+    city = str(vals.get("expected_city") or "").strip()
+    salary = str(vals.get("expected_salary") or "").strip()
+    if city or salary:
+        lines.append("")
+        lines.append("## 求职意向")
+        if role:
+            lines.append(f"- 目标岗位:{role}")
+        if city:
+            lines.append(f"- 期望城市:{city}")
+        if salary:
+            lines.append(f"- 期望薪资:{salary}")
+
+    skills = resume_service.normalize_skills(vals.get("skills") or [])
+    if skills:
+        lines += ["", "## 技能", "- " + "、".join(skills[:30])]
+
+    exp = vals.get("experience") or []
+    if isinstance(exp, list) and exp:
+        lines += ["", "## 工作经历"]
+        for e in exp[:8]:
+            if isinstance(e, dict):
+                head = " · ".join([str(e.get("org") or "").strip(), str(e.get("role") or "").strip(),
+                                   str(e.get("period") or "").strip()]).strip(" ·")
+                lines.append(f"### {head or '经历'}")
+                for d in (e.get("details") or [])[:6]:
+                    if str(d).strip():
+                        lines.append(f"- {str(d).strip()}")
+            elif str(e).strip():
+                lines.append(f"- {str(e).strip()}")
+
+    edu = str(vals.get("education") or "").strip()
+    if edu:
+        lines += ["", "## 教育", f"- {edu}"]
+    certs = resume_service.normalize_skills(vals.get("certificates") or [])
+    if certs:
+        lines += ["", "## 证书", "- " + "、".join(certs[:10])]
+    return "\n".join(lines).strip()
+
+
+def master_document(user_id: str) -> dict:
+    """主简历:用户亲手编辑的那一份。没有就用解析结果初始化一份(不落库,等用户保存)。"""
+    conn = database.get_conn()
+    row = conn.execute(
+        "SELECT content, source, updated_at FROM resume_master WHERE user_id=?", (user_id,)
+    ).fetchone()
+    if row and (row["content"] or "").strip():
+        return {"content": row["content"], "source": row["source"],
+                "updated_at": row["updated_at"], "initialized": False}
+    seed = _render_master_from_resume(user_id)
+    return {"content": seed, "source": "from_resume", "updated_at": None,
+            "initialized": bool(seed),
+            "note": "这是从你上传的简历自动生成的初稿,直接在左侧改,保存后就是你的主简历。"}
+
+
+def save_master(user_id: str, payload: dict) -> dict:
+    content = str(payload.get("content") or "")
+    if len(content) > 40000:
+        raise ValueError("主简历内容过长(上限 40000 字符)")
+    now = database.utcnow()
+    with database.tx(immediate=True) as tx:
+        tx.execute(
+            "INSERT INTO resume_master (user_id, content, source, updated_at) VALUES (?,?,?,?)"
+            " ON CONFLICT(user_id) DO UPDATE SET content=excluded.content,"
+            " source=excluded.source, updated_at=excluded.updated_at",
+            (user_id, content, str(payload.get("source") or "manual")[:20], now),
+        )
+    audit.log_action(user_id, "resume.master.save", "resume_master", user_id,
+                     detail=f"chars={len(content)}", actor="user")
+    return {"saved": True, "chars": len(content), "updated_at": now}
+
+
+def _diff_lines(base: str, variant: str) -> dict:
+    """行级差异:只报"变体新增"与"变体删除",够用且不会骗人。"""
+    b = [ln.strip() for ln in (base or "").split("\n") if ln.strip()]
+    v = [ln.strip() for ln in (variant or "").split("\n") if ln.strip()]
+    bset, vset = set(b), set(v)
+    return {
+        "added": [ln for ln in v if ln not in bset][:60],
+        "removed": [ln for ln in b if ln not in vset][:60],
+        "kept": sum(1 for ln in v if ln in bset),
+    }
+
+
+def make_variant(user_id: str, payload: dict) -> dict:
+    """从主简历派生岗位变体:改目标岗位 + 追加与岗位对应的要点,并给出差异。"""
+    job_id = payload.get("job_id")
+    if not job_id:
+        raise ValueError("必须选择目标岗位")
+    conn = database.get_conn()
+    job = conn.execute("SELECT * FROM jobs WHERE id=? AND status='active'", (job_id,)).fetchone()
+    if not job:
+        raise ValueError("岗位不存在或已失效")
+    job = dict(job)
+    master = master_document(user_id)
+    base = master["content"]
+    if not base.strip():
+        raise ValueError("还没有主简历:先在左侧写一份,或先上传简历自动生成")
+
+    title = job["title"]
+    lines = base.split("\n")
+    # 第一行(标题行)带上目标岗位;正文其它内容一律不动,保证差异可解释
+    replaced = False
+    for i, ln in enumerate(lines[:6]):
+        if ln.startswith("# "):
+            if " · " in ln:
+                lines[i] = f"{ln.split(' · ')[0]} · {title}"
+            else:
+                lines[i] = f"{ln} · {title}"
+            replaced = True
+            break
+    if not replaced:
+        lines.insert(0, f"# 简历 · {title}")
+
+    # 与岗位对应的要点:只列已确认/自述的事实,并标注来源,不新增数字
+    facts = [f for f in list_facts(user_id)
+             if f["evidence_status"] in ("material_confirmed", "user_claimed")][:6]
+    matched = []
+    desc = (job.get("description_text") or "").lower()
+    for f in facts:
+        text = str(f["content"] or "").strip()
+        if not text:
+            continue
+        hits = [w for w in ("运维", "交付", "部署", "自动化", "容器", "数据", "客户", "项目")
+                if w in text and w in desc]
+        if hits:
+            matched.append(text[:120])
+    variant = "\n".join(lines).rstrip()
+    if matched:
+        variant += "\n\n## 与「" + title + "」的对应\n" + "\n".join(f"- {m}" for m in matched)
+
+    did = sanitizer.new_id()
+    now = database.utcnow()
+    with database.tx(immediate=True) as tx:
+        tx.execute(
+            "INSERT INTO resume_draft_versions (id, user_id, target_role_name, target_job_id,"
+            " base_resume_version_id, draft_content, status, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (did, user_id, title, job_id, None, variant, "draft", now),
+        )
+    audit.log_action(user_id, "resume.variant.create", "resume_draft", did, actor="user")
+    return {"variant_id": did, "job_title": title, "content": variant,
+            "diff": _diff_lines(base, variant),
+            "note": "变体只改了目标岗位并追加了与岗位对应的已确认事实;其余内容与主简历一致。"}
+
+
+def _pipeline_status(user_id: str) -> dict:
     """工坊依赖链自检:告诉用户现在卡在哪一步、这一步该点哪里。
 
     此前的空态只说"暂无数据",用户完全不知道是缺简历、缺事实还是没选岗位

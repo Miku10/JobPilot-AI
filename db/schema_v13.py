@@ -225,6 +225,14 @@ CREATE TABLE IF NOT EXISTS analysis_insights (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_analysis_insights_run ON analysis_insights(run_id);
+-- 主简历:用户亲手维护的那一份(编辑为主,不是事实清单)。
+-- 岗位变体由它派生,派生结果存在 resume_draft_versions 里。
+CREATE TABLE IF NOT EXISTS resume_master (
+    user_id TEXT PRIMARY KEY,
+    content TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'from_resume',
+    updated_at TEXT NOT NULL
+);
 """
 
 
