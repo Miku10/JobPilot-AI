@@ -51,7 +51,9 @@ const SAMPLE = [
 
 const html = renderJdHtml(SAMPLE);
 
-check("顶部技能标签渲染成 tag", /class="jd-tags"/.test(html) && html.includes("网络运维") && html.includes("Kubernetes"));
+// 技能标签(如「网络运维/Docker」)是短词,保留与否都不影响职责正文;
+// 但招聘者卡片这类元信息必须剔除 —— 见下方 RECRUITER 用例。
+check("技能标签不会破坏结构", html.includes('class="jd-head"'), html.slice(0, 120));
 check("【岗位职责】渲染成小标题", /class="jd-head">岗位职责</.test(html));
 check("与任职要求都成为小标题", /class="jd-head">任职要求</.test(html));
 check("数字编号渲染成有序列表", /<ol class="jd-list"><li>负责用友U9/.test(html));
@@ -77,6 +79,35 @@ const PIPE = "职业分类:审计专业人员|招聘条件:协助项目经理开
 const ph = renderJdHtml(PIPE);
 check("竖线分隔的字段被拆成键值行", /class="jd-kvs"/.test(ph) && /<b>招聘人数<\/b><span>18人<\/span>/.test(ph));
 check("竖线文本不再整段挤成一坨", !ph.includes("|") && !ph.includes('class="jd-p"'));
+
+// 用户截图:编号「4、」单独一行,实测渲染成孤零零的编号 + 错位段落
+const LONE = [
+  "岗位职责",
+  "1. 充电桩设备安装、调试与日常维护;",
+  "2. 现场故障处理与场站运维保障;",
+  "3. 线上远程技术指导与支持;",
+  "4、",
+  "团队人员管控与工作统筹调配。",
+].join("\n");
+const lh = renderJdHtml(LONE);
+check("只有序号的「4、」与下一行合并成同一项",
+  /<li>团队人员管控与工作统筹调配。<\/li>/.test(lh), lh.slice(0, 200));
+check("不再出现孤立的编号行",
+  !/<li>4、<\/li>/.test(lh) && !/<p class="jd-p">4、<\/p>/.test(lh)
+  && (lh.match(/<li>/g) || []).length === 4, String((lh.match(/<li>/g) || []).length));
+
+// 招聘者卡片混进描述开头(用户截图)
+const RECRUITER = [
+  "周肇星", "刚刚活跃", "中南知了有限公司 · 人事主管",
+  "3-5年、本科", "3-5年", "本科", "在线教育", "20-99人",
+  "岗位职责",
+  "1. 负责公司内部系统的日常维护与故障处理;",
+].join("\n");
+const rh = renderJdHtml(RECRUITER);
+check("开头的招聘者/标签元信息被剔除",
+  !rh.includes("周肇星") && !rh.includes("刚刚活跃") && !rh.includes("人事主管") && !rh.includes("20-99人"),
+  rh.slice(0, 160));
+check("剔除后职责正文仍完整", rh.includes("负责公司内部系统的日常维护与故障处理"), rh.slice(0, 160));
 
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length) {

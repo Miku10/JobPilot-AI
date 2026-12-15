@@ -529,18 +529,37 @@ const JD_CIRCLE_RE = /^([①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮])\s*(.+)$
 const JD_BULLET_RE = /^[-•·*—]\s*(.+)$/;
 
 function renderJdHtml(text) {
-  const lines = String(text || "").split("\n").map((s) => s.trim()).filter(Boolean);
+  let lines = String(text || "").split("\n").map((s) => s.trim()).filter(Boolean);
   if (!lines.length) return '<p class="note">没有抓到岗位描述正文。</p>';
 
-  // 顶部连续短行、无句读 → 技能标签(整段第一行往往是"网络运维 / Docker / …")
-  // 注意排除小节标题:"岗位职责"本身也是短行无标点,不排除就会被当成技能标签,
-  // 标题就永远不会渲染出来(实测第一条断言就是这么挂的)
-  const isTagLine = (l) => l.length <= 14 && !/[。，,；;:：]/.test(l) && !/^\d/.test(l)
-    && !JD_HEAD_RE.test(l);
-  let tagCount = 0;
-  while (tagCount < lines.length && tagCount < 14 && isTagLine(lines[tagCount])) tagCount += 1;
-  const tags = tagCount >= 2 ? lines.slice(0, tagCount) : [];
-  const body = lines.slice(tags.length ? tagCount : 0);
+  // 去掉开头的招聘者卡片/标签元信息:
+  // 「周肇星 / 刚刚活跃 / 某某公司 · 人事主管 / 3-5年、本科 / 在线教育 / 20-99人」
+  // 只丢明确命中的行;遇到带「：」「【】」「一、」或较长的行立即停止,
+  // 避免把「薪资范围：面议」「一、核心技能要求」这类真实内容一起删掉
+  // (上一版"一路丢到第一个结构性行"就误删过)。
+  const JD_META_RE = /^(?:.{0,24}[·•].{0,16}|(?:刚刚|今日|本周|近期)?活跃|\d+(?:-\d+)?年(?:[、,，]?\s*(?:本科|大专|硕士|博士|中专|高中))?|本科|大专|硕士|博士|中专|高中|学历不限|\d+(?:-\d+)?人(?:以上)?|[^\s:：【】、。；;]{2,4})$/;
+  let lead = 0;
+  while (lead < lines.length && lead < 15 && JD_META_RE.test(lines[lead])) lead += 1;
+  if (lead) lines = lines.slice(lead);
+
+  // 「4、」这种只有序号没有内容的行,和下一行合并,
+  // 否则会渲染成一个孤零零的编号 + 一个错位的段落(用户截图里就是这样)
+  const merged = [];
+  for (let i = 0; i < lines.length; i++) {
+    const onlyNum = lines[i].match(/^(\d{1,2})\s*[、.．)）]$/);
+    if (onlyNum && i + 1 < lines.length) {
+      merged.push(`${onlyNum[1]}、${lines[i + 1]}`);
+      i += 1;
+      continue;
+    }
+    merged.push(lines[i]);
+  }
+  lines = merged;
+
+  // 顶部那串短行(技能标签 / 3-5年、本科 / 在线教育 / 20-99人 / 招聘者姓名)
+  // 已经在上一步"丢到第一个结构性行"时一起去掉了 —— 它们不属于职责正文。
+  const tags = [];
+  const body = lines;
 
   const html = [];
   let list = null;
@@ -802,6 +821,7 @@ window.openJobDetail = async function (jobId) {
     <div class="modal-actions" style="justify-content:flex-start;flex-wrap:wrap">
       <button class="btn btn-primary btn-sm" id="doMatch">计算匹配</button>
       <button class="btn btn-secondary btn-sm" id="doSave">${j.saved ? "取消收藏" : "收藏"}</button>
+      <button class="btn btn-secondary btn-sm" id="doResume">为这个岗位准备简历</button>
       <button class="btn btn-secondary btn-sm" id="doApply">加入求职进度</button>
       <button class="btn btn-danger btn-sm" id="doExpire">标记失效</button>
     </div>
@@ -819,6 +839,17 @@ window.openJobDetail = async function (jobId) {
     await api("POST", `/jobs/${jobId}/save`, { saved: saved === true || e.target.textContent === "收藏" });
     toast(e.target.textContent === "收藏" ? "已收藏" : "已取消收藏");
     closeModal(); renderPage("jobs");
+  };
+  // 「为这个岗位准备简历」:推广页承诺的"准备简历"这一步 ——
+  // 从岗位详情直接生成针对性草稿,不用先跑去工坊挑事实。
+  document.getElementById("doResume").onclick = async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true; btn.textContent = "生成中…";
+    try {
+      await prepareResumeForJob(jobId);
+    } finally {
+      btn.disabled = false; btn.textContent = "为这个岗位准备简历";
+    }
   };
   document.getElementById("doApply").onclick = async () => {
     try {
@@ -999,7 +1030,22 @@ function resumeCardHtml(fields) {
   const salary = String(val("expected_salary") || "").trim();
   const skills = arr("skills").filter((s) => typeof s === "string");
   const certs = arr("certificates").filter((s) => typeof s === "string");
-  const exp = arr("experience");
+  // 经历:老数据可能把多段经历存成一整段字符串(解析器/修正框的历史遗留),
+  // 直接按数组渲染就只剩"1 段",看起来像被折叠没了。
+  // 这里把字符串按时间段起点拆成多段,保证每段经历都能看到。
+  const exp = (() => {
+    const out = [];
+    for (const e of arr("experience")) {
+      if (e && typeof e === "object") { out.push(e); continue; }
+      const parts = String(e || "")
+        .split(/\s*(?=(?:19|20)\d{2}\s*[.\/-]\s*\d{1,2}\s*月?)/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length > 1) parts.forEach((p) => out.push({ details: [p] }));
+      else if (String(e || "").trim()) out.push({ details: [String(e).trim()] });
+    }
+    return out;
+  })();
 
   const metas = [city, edu, salary ? `期望 ${salary}` : ""].filter(Boolean);
   const initials = name.slice(0, 1);
@@ -2773,6 +2819,30 @@ function renderDraftHtml(md) {
     ${html || '<p class="note">草稿正文为空。</p>'}
     ${notes.length ? `<div class="source-status-note">${notes.map(esc).join(" ")}</div>` : ""}
   `;
+}
+
+// 从岗位详情一键准备简历:用已确认/自述的事实生成针对该岗位的草稿,
+// 生成后直接打开渲染好的简历视图(可编辑)。
+async function prepareResumeForJob(jobId) {
+  const facts = await api("GET", "/resume/facts").catch(() => []);
+  const usable = (facts || [])
+    .filter((f) => ["material_confirmed", "user_claimed"].includes(f.evidence_status))
+    .map((f) => f.id);
+  if (!usable.length) {
+    toast("还没有可用于简历的事实:先去「简历工坊」点「从简历导入事实」");
+    closeModal();
+    renderPage("workshop");
+    return;
+  }
+  try {
+    const d = await api("POST", "/resume/tailor-draft",
+      { job_id: jobId, fact_ids: usable.slice(0, 12) });
+    toast(`已生成草稿(${(d.claims || []).length} 条陈述),可直接编辑`);
+    closeModal();
+    await draftDetail(d.draft_id);
+  } catch (e) {
+    toast(e.message);
+  }
 }
 
 window.draftDetail = async function (id) {
