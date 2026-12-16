@@ -1135,7 +1135,7 @@ function resumeCardHtml(fields) {
       <div class="resume-skill-grid">${skills.slice(0, 30).map((s) => `<span class="tag">${esc(s)}</span>`).join("")}</div></div>` : ""}
     ${order.filter((k) => groups[k] && groups[k].length).map((k) => `
       <div class="resume-section"><h3>${RESUME_KIND_LABEL[k]}</h3>
-        <div class="resume-timeline">${groups[k].slice(0, 8).map(entryHtml).join("")}</div>
+        <div class="resume-timeline">${groups[k].map(entryHtml).join("")}</div>
       </div>`).join("")}
     ${certs.length ? `<div class="resume-section"><h3>证书</h3>
       <div class="resume-skill-grid">${certs.map((c) => `<span class="tag gray">${esc(c)}</span>`).join("")}</div></div>` : ""}
@@ -1221,25 +1221,43 @@ window.deleteResume = function (resumeId, name) {
 
 window.editField = async function (resumeId, versionId, key) {
   const label = RESUME_FIELD_LABELS[key] || key;
+  // 结构化字段(经历/教育/项目)不能在这里当自由文本改:
+  // 之前用单行 input 预填 fieldValueText,点一次确认就把 10 段结构化经历
+  // 压回成一串文本存进去,简历随之"缩成简略"。这里只允许确认,保住结构。
+  const STRUCTURED = ["experience", "education_list", "projects", "internships"];
   let current = "";
+  let original = null;
   try {
     const f = await api("GET", `/resumes/${resumeId}/versions/${versionId}/fields/${encodeURIComponent(key)}`);
+    original = f.value;
     current = fieldValueText(f.value);
   } catch (e) { toast(e.message); return; }
   openModal(`
     <div class="modal-head"><h3>修正「${esc(label)}」</h3><button class="modal-close" onclick="closeModal()">×</button></div>
     <div class="field"><label for="efValue">${esc(label)}</label>
-      <input type="text" id="efValue" value="${esc(current)}"
-             placeholder="${["skills", "certificates"].includes(key) ? "逗号分隔,例如:Python, SQL" : ""}"/></div>
-    <p class="note">${["skills", "certificates"].includes(key) ? "多个值用逗号分隔。" : "确认后该字段标记为已确认,置信度置为 100%。"}</p>
+      ${STRUCTURED.includes(key)
+        ? `<textarea id="efValue" rows="10" readonly style="min-height:200px">${esc(current)}</textarea>`
+        : `<input type="text" id="efValue" value="${esc(current)}"
+             placeholder="${["skills", "certificates"].includes(key) ? "逗号分隔,例如:Python, SQL" : ""}"/>`}</div>
+    <p class="note">${STRUCTURED.includes(key)
+      ? "这是结构化条目,这里只做确认不改写(直接保存会把多条经历压成一段)。要改内容请用下方列表里的「改一改」。"
+      : (["skills", "certificates"].includes(key) ? "多个值用逗号分隔。" : "确认后该字段标记为已确认,置信度置为 100%。")}</p>
     <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">取消</button>
       <button class="btn btn-primary" id="efSave">确认修正</button></div>`);
   document.getElementById("efSave").onclick = async () => {
-    let value = document.getElementById("efValue").value;
-    if (["skills", "certificates"].includes(key)) value = value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+    const el = document.getElementById("efValue");
+    const text = el.value;
+    let value;
+    if (STRUCTURED.includes(key) || text === current) {
+      value = original;          // 结构化字段 / 未修改:原样回写,绝不用扁平文本覆盖
+    } else if (["skills", "certificates"].includes(key)) {
+      value = text.split(/[,，、;；]/).map((x) => x.trim()).filter(Boolean);
+    } else {
+      value = text;
+    }
     try {
       await api("PATCH", `/resumes/${resumeId}/versions/${versionId}`, { field_key: key, value });
-      closeModal(); toast("已确认更新"); renderPage("resumes");
+      closeModal(); toast("已确认"); renderPage("resumes");
     } catch (e) { toast(e.message); }
   };
 };
