@@ -137,8 +137,17 @@ def market_overview(user_id: str, persona: str = "white_collar", region: str | N
     }
 
 
+def _fitted_corpus(user_id: str) -> str:
+    """和我对得上的岗位(job_matches score>=60)的正文,用来剔除无关技能。"""
+    conn = database.get_conn()
+    rows = conn.execute(
+        "SELECT j.description_text d FROM job_matches m JOIN jobs j ON j.id = m.job_id"
+        " WHERE m.user_id=? AND m.score >= 60 ORDER BY m.score DESC LIMIT 40", (user_id,)).fetchall()
+    return "\n".join(str(r["d"] or "").lower() for r in rows)
+
+
 def skill_trends(user_id: str, persona: str = "white_collar", region: str | None = None,
-                 window_days: int = 30, limit: int = 15) -> dict:
+                 window_days: int = 30, limit: int = 15, relevant: bool = False) -> dict:
     """技能需求趋势(MI-004/007/008):mention_rate、employer_coverage、period_change + 证据。"""
     conn = database.get_conn()
     sync_observations_from_jobs(user_id)
@@ -221,6 +230,12 @@ def skill_trends(user_id: str, persona: str = "white_collar", region: str | None
         })
     out.sort(key=lambda x: -x["mention_rate"])
     out = out[:limit]
+    # 只算"和你能对上的岗位"里真正出现的技能:市场样本混着设计/产品岗,
+    # 不筛就会把「交互设计」推给运维(用户明确说这没用)。
+    if relevant:
+        corpus = _fitted_corpus(user_id)
+        if corpus:
+            out = [x for x in out if str(x.get("skill_name") or "").lower() in corpus]
     # 保存快照(可追溯)
     now = database.utcnow()
     with database.tx(immediate=True) as tx:

@@ -2411,7 +2411,7 @@ async function renderCareer() {
   const load = async () => {
     const [skills, summary, mk, run] = await Promise.all([
       api("GET", "/career/skills"), api("GET", "/career/profile"),
-      api("GET", "/market/skills?window_days=30&limit=10").catch(() => ({ skills: [] })),
+      api("GET", "/market/skills?window_days=30&limit=10&relevant=1").catch(() => ({ skills: [] })),
       api("GET", "/analysis/latest").catch(() => null),
     ]);
     const statusTag = (k) => {
@@ -2702,8 +2702,41 @@ window.msDone = function (id) {
     <p class="note">请确认交付物已按验收标准完成。完成记录将保存你的确认时间;完成后可把成果沉淀为简历事实(需要你描述与确认,不会自动生成)。</p>
     <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">还没完成</button><button class="btn btn-primary" id="msDoneOk">确认完成</button></div>`);
   document.getElementById("msDoneOk").onclick = async () => {
-    try { await api("PATCH", `/growth/milestones/${id}`, { status: "done", user_confirmed: true }); closeModal(); toast("已确认完成"); renderPage("growth"); }
-    catch (e) { toast(e.message); }
+    try {
+      const plans = await api("GET", "/growth/plans").catch(() => []);
+      let ms = null;
+      for (const p of plans) {
+        ms = (p.milestones || []).find((x) => x.id === id) || ms;
+      }
+      await api("PATCH", `/growth/milestones/${id}`, { status: "done", user_confirmed: true });
+      // 闭环:完成任务 -> 记为技能证据 -> 你确认 -> 竞争力和简历才会变。
+      // 不接这一步,"做完了"永远只是个状态。
+      if (ms) {
+        const skill = String(ms.title || "").replace(/^补齐\s*/, "").trim();
+        try {
+          const ev = await api("POST", "/career/evidence", {
+            skill,
+            evidence_type: "project",
+            title: ms.title,
+            description: `${ms.deliverable || ""} · 验收:${ms.acceptance_criteria || ""}`,
+            user_confirmed: true,
+          });
+          if (ev && ev.evidence_id) {
+            await api("PATCH", `/career/evidence/${ev.evidence_id}/verify`);
+          }
+          closeModal();
+          toast(`已完成,并记为「${skill}」的可核验证据`);
+          renderPage("growth");
+          return;
+        } catch (e) {
+          closeModal();
+          toast(`已完成;但记为证据失败:${e.message}`);
+          renderPage("growth");
+          return;
+        }
+      }
+      closeModal(); toast("已确认完成"); renderPage("growth");
+    } catch (e) { toast(e.message); }
   };
 };
 window.msHarvest = async function (id) {

@@ -1232,8 +1232,10 @@ def api_market_overview(request: Request, persona: str = "white_collar", region:
 
 @app.get("/api/v1/market/skills")
 def api_market_skills(request: Request, persona: str = "white_collar", region: str = "",
-                      window_days: int = Query(30, ge=7, le=365), limit: int = Query(15, le=50)):
-    return market_service.skill_trends(user_id_from_request(request), persona, region or None, window_days, limit)
+                      window_days: int = Query(30, ge=7, le=365), limit: int = Query(15, le=50),
+                      relevant: int = 0):
+    return market_service.skill_trends(user_id_from_request(request), persona, region or None,
+                                       window_days, limit, bool(relevant))
 
 
 @app.get("/api/v1/market/trends/{trend_id}")
@@ -1254,6 +1256,15 @@ def api_career_skills(request: Request):
 async def api_career_skill_upsert(request: Request, payload: dict):
     try:
         return career_service.upsert_skill(user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.patch("/api/v1/career/evidence/{evidence_id}/verify")
+def api_verify_evidence(request: Request, evidence_id: str):
+    """确认一条证据(用户确认后才算可核验);确认后竞争力分数才会变。"""
+    try:
+        return career_service.verify_evidence(user_id_from_request(request), evidence_id)
     except ValueError as e:
         raise _http(e)
 

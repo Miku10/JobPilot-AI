@@ -239,6 +239,21 @@ def add_evidence(user_id: str, payload: dict) -> dict:
             "verification_status": "verified" if etype in ("certificate", "file") and payload.get("user_confirmed") else "pending"}
 
 
+def verify_evidence(user_id: str, evidence_id: str) -> dict:
+    """用户确认证据:把 pending 置为 verified。"""
+    conn = database.get_conn()
+    row = conn.execute("SELECT id FROM skill_evidence WHERE id=? AND user_id=?",
+                       (evidence_id, user_id)).fetchone()
+    if not row:
+        raise ValueError("证据不存在")
+    now = database.utcnow()
+    with database.tx(immediate=True) as tx:
+        tx.execute("UPDATE skill_evidence SET verification_status='verified',"
+                   " user_confirmed_at=?, updated_at=? WHERE id=?", (now, now, evidence_id))
+    audit.log_action(user_id, "career.evidence.verify", "skill_evidence", evidence_id, actor="user")
+    return {"evidence_id": evidence_id, "verification_status": "verified"}
+
+
 def gap_analysis(user_id: str, payload: dict) -> dict:
     """目标岗位对照(CI-003):命中/缺证据/待学习/可迁移 + 映射依据。"""
     conn = database.get_conn()
