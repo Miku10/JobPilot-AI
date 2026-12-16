@@ -2236,9 +2236,10 @@ async function renderMarket() {
     const persona = document.getElementById("mkPersona").value;
     const region = document.getElementById("mkRegion").value.trim();
     const days = document.getElementById("mkWindow").value;
-    const [ov, tr] = await Promise.all([
+    const [ov, tr, mine] = await Promise.all([
       api("GET", `/market/overview?persona=${persona}&window_days=${days}${region ? `&region=${encodeURIComponent(region)}` : ""}`),
       api("GET", `/market/skills?persona=${persona}&window_days=${days}${region ? `&region=${encodeURIComponent(region)}` : ""}`),
+      api("GET", "/career/skills").catch(() => []),
     ]);
     const s = ov.sample;
     const sigTag = ov.signal_level === "trend_candidate"
@@ -2258,6 +2259,25 @@ async function renderMarket() {
         <div class="card stat-card"><div class="stat-top">去重企业</div><div class="stat-number">${s.unique_employers}</div><div class="stat-foot">按内容指纹去重</div></div>
         <div class="card stat-card"><div class="stat-top">独立来源</div><div class="stat-number">${s.unique_sources}</div><div class="stat-foot">${esc(Object.entries(s.source_distribution).map(([k,v]) => `${k} ${v}`).join(" · ") || "—")}</div></div>
         <div class="card stat-card"><div class="stat-top">薪资观察</div><div class="stat-number" style="font-size:19px">${esc(salaryText)}</div><div class="stat-foot">${esc(ov.salary.note)}</div></div>
+      </div>
+
+      <div class="card panel" style="margin-bottom:var(--s4)">
+        <div class="panel-head"><h3>最常被要求的技能</h3><span class="micro">按提及岗位数排序 · 前 5</span></div>
+        ${(() => {
+          const own = new Set((mine || []).map((m) => String(m.canonical_name || "").toLowerCase()));
+          const top = (tr.skills || []).slice(0, 5);
+          if (!top.length) return '<p class="note">样本不足,暂不展示。</p>';
+          const missing = top.filter((t) => !own.has(String(t.skill_name || "").toLowerCase()));
+          return `<div class="skill-rank">${top.map((t, i) => `
+            <div class="skill-rank-row">
+              <span class="rank">${i + 1}</span>
+              <div class="bar-wrap">
+                <div class="bar" style="width:${Math.max(6, Math.round((t.mention_rate || 0) * 100))}%"></div>
+                <span class="bar-label">${esc(t.skill_name)} <b>${esc(t.mention_rate_display || "")}</b>${own.has(String(t.skill_name || "").toLowerCase()) ? ' <span class="tag green">已有</span>' : ""}</span>
+              </div>
+            </div>`).join("")}</div>
+            <div class="source-status-note">前 ${top.length} 个里你已录入 ${top.length - missing.length} 个${missing.length ? `,还缺 ${esc(missing.slice(0, 4).map((x) => x.skill_name).join("、"))}` : ";这些就是简历里最该突出的关键词。"}</div>`;
+        })()}
       </div>
 
       <div class="card panel" style="margin-bottom:var(--s4)">
@@ -2494,6 +2514,12 @@ async function renderGrowth() {
   const overdue = allMs.filter((m) => m.overdue).length;
   const noDue = allMs.filter((m) => !m.due_date && m.status !== "done").length;
   body.innerHTML = `
+    <div class="card panel" style="margin-bottom:var(--s4)">
+      <div class="panel-head"><h3>按市场缺口生成</h3><span class="micro">结合岗位需求与你的现状</span></div>
+      <p class="note" style="margin-bottom:10px">取近 30 天岗位真实要求的技能,减去你已录入的技能,每条任务都带"为什么学"的依据。</p>
+      <div class="row-actions"><button class="btn btn-primary btn-sm" id="gpMarket">生成学习计划</button></div>
+      <div id="gpMarketBox" style="margin-top:10px"></div>
+    </div>
     <div class="notice-box"><strong>成长建议不是培训广告:</strong>优先选择与目标岗位真实要求相关、投入成本可承受、能产出项目或能力证据的任务。学习记录不等于技能掌握,完成只能由你确认。</div>
     <div class="stat-grid">
       <div class="card stat-card"><div class="stat-top">成长任务</div><div class="stat-number">${allMs.length}</div><div class="stat-foot">来自 ${plans.length} 个计划</div></div>
@@ -2533,6 +2559,32 @@ async function renderGrowth() {
             </div>
           </div>`).join("")}
       </div>`).join("") : '<div class="card panel"><div class="empty-state">暂无成长计划。可从「我的竞争力」的差距分析一键生成,或手动新建。</div></div>'}`;
+  document.getElementById("gpMarket").onclick = async (e) => {
+    const btn = e.currentTarget;
+    const box = document.getElementById("gpMarketBox");
+    btn.disabled = true; btn.textContent = "生成中…";
+    try {
+      const r = await api("POST", "/growth/plans/from-market", {});
+      if (r.ready) { box.innerHTML = `<p class="note">${esc(r.note || "")}</p>`; return; }
+      const d = r.draft || {};
+      box.innerHTML = `<div class="jd-body">
+          <h4 class="jd-head">将要生成 ${(d.milestones || []).length} 个学习任务</h4>
+          <ul class="jd-list">${(d.milestones || []).map((m) => `<li><strong>${esc(m.title)}</strong> — ${esc(m.rationale || "")}</li>`).join("")}</ul>
+        </div>
+        <button class="btn btn-primary btn-sm" id="gpMarketOk" style="margin-top:8px">确认保存</button>`;
+      document.getElementById("gpMarketOk").onclick = async () => {
+        try {
+          await api("POST", "/growth/plans/from-market", { confirm: true });
+          toast("学习计划已保存");
+          renderPage("growth");
+        } catch (err) { toast(err.message); }
+      };
+    } catch (err) {
+      box.innerHTML = `<p class="note text-danger">${esc(err.message)}</p>`;
+    } finally {
+      btn.disabled = false; btn.textContent = "生成学习计划";
+    }
+  };
   document.getElementById("gpNew").onclick = () => {
     openModal(`
       <div class="modal-head"><h3>手动新建成长计划</h3><button class="modal-close" onclick="closeModal()">×</button></div>
@@ -2690,6 +2742,11 @@ function humanRef(sourceType, sourceRef) {
 // 此前页面只显示"暂无事实",用户完全不知道前面还缺简历解析。
 function pipelineHtml(p) {
   if (!p) return "";
+  // 就绪后这 5 步全是 ✓,对求职者没有信息量:收成一行,只在卡住时展开
+  if (p.ready) {
+    return `<div class="source-status-note" style="margin-bottom:var(--s4)">依赖链已就绪:`
+      + `${(p.steps || []).map((x) => esc(x.label)).join(" → ")}</div>`;
+  }
   return `
     <div class="card panel" style="margin-bottom:var(--s4)">
       <div class="panel-head"><h3>还差什么</h3>
@@ -3021,3 +3078,26 @@ window.draftReview = async function (draftId) {
     toast("已保存审核结果;外发仍需走审批流程"); closeModal(); renderPage("workshop");
   } catch (e) { toast(e.message); }
 };
+
+// ---------- 新数据自动刷新 ----------
+// 插件在后台同步岗位时,这里轮询计数:变多就提示"新增 N 个岗位"并刷新当前页,
+// 用户不用手动 F5 才知道有新岗位进来。
+let __jobTotal = null;
+async function pollNewJobs() {
+  try {
+    const st = await api("GET", "/job-stats");
+    if (st.total == null) return;
+    if (__jobTotal === null) { __jobTotal = st.total; return; }
+    if (st.total > __jobTotal) {
+      const added = st.total - __jobTotal;
+      __jobTotal = st.total;
+      toast(`新增 ${added} 个岗位,已刷新`);
+      const cur = pageFromPath();
+      if (["dashboard", "jobs", "progress"].includes(cur)) renderPage(cur);
+    } else if (st.total < __jobTotal) {
+      __jobTotal = st.total;
+    }
+  } catch (e) { /* 未登录或后端重启时静默 */ }
+}
+setTimeout(pollNewJobs, 8000);
+setInterval(pollNewJobs, 40000);

@@ -118,6 +118,53 @@ def create_plan_from_gap(user_id: str, payload: dict) -> dict:
     return {"draft": plan, "note": "草稿已生成;确认后请调用 confirm=true 保存"}
 
 
+def create_plan_from_market(user_id: str, payload: dict) -> dict:
+    """按"市场真实要求 - 我已录入的技能"生成学习计划。
+
+    用户反馈:原来的成长计划只是卡片展示,没有和职位需求挂钩。
+    这里用市场技能信号算出缺口,每个任务都带"为什么学"的依据。
+    """
+    from datetime import date, timedelta
+
+    from . import career_service, market_service
+
+    window_days = int(payload.get("window_days") or 30)
+    persona = payload.get("persona") or "white_collar"
+    region = payload.get("region") or None
+    trend = market_service.skill_trends(user_id, persona, region, window_days, 15)
+    rows = trend.get("skills") or []
+    if not rows:
+        raise ValueError("市场样本不足:先在岗位发现里采集并同步一批岗位,再来生成计划")
+
+    own = {str(s.get("canonical_name") or "").strip().lower()
+           for s in career_service.list_skills(user_id)}
+    gaps = [r for r in rows if str(r.get("skill_name") or "").strip().lower() not in own][:5]
+    if not gaps:
+        return {"ready": True, "draft": None,
+                "note": "市场前列的技能你都已录入,可以直接去优化简历。"}
+
+    today = _today_utc_date()
+    milestones = []
+    for g in gaps:
+        name = g.get("skill_name")
+        demand = g.get("mention_rate_display") or ""
+        milestones.append({
+            "title": f"补齐 {name}",
+            "rationale": f"近 {window_days} 天有 {demand} 的岗位要求 {name},你还没有录入这项能力。",
+            "deliverable": f"一个能证明 {name} 的小产出:项目片段 / 练习记录 / 证书任一即可",
+            "acceptance_criteria": f"能在简历里写出一条带结果的 {name} 经历",
+            "estimated_effort": "2-4 周(按你每周可投入时间调整)",
+            "due_date": (date.fromisoformat(today) + timedelta(days=30)).isoformat(),
+        })
+    plan = {"title": f"按市场缺口制定的学习计划(近 {window_days} 天)",
+            "target_role_name": None, "milestones": milestones}
+    if payload.get("confirm"):
+        return create_plan(user_id, plan)
+    return {"ready": False, "draft": plan,
+            "gaps": [{"skill": g.get("skill_name"), "demand": g.get("mention_rate_display")} for g in gaps],
+            "note": "草稿已生成;确认后保存为计划"}
+
+
 def get_plan(plan_id: str, user_id: str) -> dict | None:
     conn = database.get_conn()
     p = conn.execute("SELECT * FROM growth_plans WHERE id=? AND user_id=?", (plan_id, user_id)).fetchone()

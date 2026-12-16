@@ -1285,6 +1285,28 @@ def api_gap_list(request: Request):
 
 
 # ---- 成长计划 ----
+@app.post("/api/v1/growth/plans/from-market")
+async def api_growth_from_market(request: Request, payload: dict):
+    """按市场技能缺口生成学习计划(草稿 -> confirm=True 保存)。"""
+    try:
+        return growth_service.create_plan_from_market(user_id_from_request(request), payload)
+    except ValueError as e:
+        raise _http(e)
+
+
+@app.get("/api/v1/job-stats")
+def api_jobs_stats(request: Request):
+    """岗位计数:插件同步新数据后,前端靠它触发自动刷新与提示。"""
+    conn = database.get_conn()
+    uid = user_id_from_request(request)
+    total = conn.execute(
+        "SELECT COUNT(*) c FROM jobs WHERE user_id=? AND status='active'", (uid,)).fetchone()["c"]
+    today = conn.execute(
+        "SELECT COUNT(*) c FROM jobs WHERE user_id=? AND status='active'"
+        " AND date(first_seen_at)=date('now')", (uid,)).fetchone()["c"]
+    return {"total": total, "today": today}
+
+
 @app.get("/api/v1/growth/plans")
 def api_growth_plans(request: Request):
     return growth_service.list_plans(user_id_from_request(request))

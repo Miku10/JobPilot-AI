@@ -2068,3 +2068,16 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) {
   .master-layout { grid-template-columns: 1fr; }
   .master-editor { min-height: 300px; }
 }
+
+/* 市场洞察:技能需求排行(横向条形,按提及岗位数) */
+.skill-rank { display: grid; gap: 10px; margin: 6px 0 10px; }
+.skill-rank-row { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 10px; align-items: center; }
+.skill-rank-row .rank { font-size: 11px; font-weight: 800; color: var(--content-3); text-align: right; }
+.bar-wrap { position: relative; min-height: 26px; display: flex; align-items: center; }
+.bar-wrap .bar {
+  position: absolute; left: 0; top: 0; bottom: 0; border-radius: 6px;
+  background: var(--accent-weak); border: 1px solid var(--line);
+}
+.bar-wrap .bar-label { position: relative; padding: 0 8px; font-size: 12px; color: var(--content); }
+.bar-wrap .bar-label b { color: var(--content-2); font-weight: 700; margin-left: 4px; }
+@media (max-width: 760px) { .skill-rank-row { grid-template-columns: 16px minmax(0, 1fr); gap: 8px; } }
