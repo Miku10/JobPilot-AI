@@ -814,6 +814,22 @@ window.openJobDetail = async function (jobId) {
       <span>${esc(j.company_name || "用工方未填写")}</span><span>${esc(j.location.city || "地点未填写")}</span>
       <span>${esc(fmtSalary(j.salary))}</span><span>${j.employment_type === "full_time" ? "全职" : esc(j.employment_type)}</span>
     </div>
+    ${(() => {
+      // 公司/招聘者元信息从岗位描述里摘出来了,这里单独用标签展示,
+      // 不再混在职责正文里。
+      const cm = (j.requirements && j.requirements.company_meta) || {};
+      const tags = [
+        cm.industry ? `行业 ${cm.industry}` : "",
+        cm.scale ? `规模 ${cm.scale}` : "",
+        cm.experience ? `经验 ${cm.experience}` : "",
+        cm.degree ? `学历 ${cm.degree}` : "",
+        cm.recruiter ? `招聘者 ${cm.recruiter}` : "",
+        cm.reporter || "",
+      ].filter(Boolean);
+      return tags.length
+        ? `<div class="job-tags">${tags.map((t) => `<span class="tag gray">${esc(t)}</span>`).join("")}</div>`
+        : "";
+    })()}
     ${j.blue_collar_terms ? `<div class="callout ok" style="margin-bottom:var(--s3)"><strong>蓝领条件</strong><div class="note" style="margin-top:4px">
       ${j.blue_collar_terms.duration ? "工期: " + esc(j.blue_collar_terms.duration) + "<br/>" : ""}
       ${j.blue_collar_terms.accommodation ? "食宿: " + esc(j.blue_collar_terms.accommodation) + "<br/>" : ""}
