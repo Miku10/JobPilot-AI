@@ -5,7 +5,7 @@ import json
 import re
 
 from ..db import database
-from ..security import sanitizer
+from ..security import audit, sanitizer
 
 PROFILE_TYPES = ("white_collar", "blue_collar", "hybrid")
 
@@ -102,6 +102,57 @@ def _clean_experience(items) -> list:
     if buf:
         out.append("".join(buf))
     return out
+
+
+def sync_preferences_from_resume(user_id: str) -> dict:
+    """简历更新后同步画像的城市/薪资/标题。
+
+    用户反馈:简历里写了 4 个期望城市,匹配却说"不在期望城市 ['长沙市'] 内"。
+    根因是画像里的 preferences 是旧值 —— 简历重解析后没人更新画像。
+    """
+    from . import resume_service
+
+    latest = resume_service.latest_parsed(user_id)
+    if not latest:
+        return {"updated": False, "reason": "还没有解析过的简历"}
+    vals = resume_service.field_values(latest)
+    city_raw = str(vals.get("expected_city") or "")
+    cities = [c for c in re.split(r"[,，/、;；\s]+", city_raw) if c]
+    salary = None
+    try:
+        salary = job_service.parse_salary_text(str(vals.get("expected_salary") or ""))
+    except Exception:
+        salary = None
+
+    conn = database.get_conn()
+    row = conn.execute(
+        "SELECT id, preferences, constraints_json, title FROM career_profiles"
+        " WHERE user_id=? ORDER BY updated_at DESC LIMIT 1", (user_id,)).fetchone()
+    if not row:
+        return {"updated": False, "reason": "还没有求职画像"}
+    prefs = {}
+    try:
+        prefs = json.loads(row["preferences"] or "{}")
+    except json.JSONDecodeError:
+        prefs = {}
+    before = list(prefs.get("cities") or [])
+    if cities:
+        prefs["cities"] = cities
+    if salary and salary.get("min"):
+        prefs["salary_min"] = salary["min"]
+        prefs["salary_period"] = salary.get("period") or "month"
+
+    # 标题里不要再带城市前缀(城市可能有 4 个,取第一个会误导)
+    title = row["title"] or ""
+    role = str(vals.get("target_role") or "").strip()
+    if role and (not title or any(title.startswith(c) for c in before)):
+        title = role[:60]
+
+    with database.tx(immediate=True) as tx:
+        tx.execute("UPDATE career_profiles SET preferences=?, title=?, updated_at=? WHERE id=?",
+                   (json.dumps(prefs, ensure_ascii=False), title, database.utcnow(), row["id"]))
+    audit.log_action(user_id, "profile.sync_from_resume", "career_profile", row["id"], actor="system")
+    return {"updated": True, "cities_before": before, "cities_after": prefs.get("cities"), "title": title}
 
 
 def get_profile(profile_id: str, user_id: str) -> dict | None:

@@ -80,6 +80,26 @@ def _salary_dim(profile_prefs: dict, job_salary: dict) -> tuple[float, list[str]
     return 0.15, [f"岗位下限 {j_min} 低于期望下限 {p_min}"]
 
 
+def _prefs_with_resume_cities(profile: dict) -> dict:
+    """画像 preferences 可能是旧的:简历里写了 4 个期望城市,画像里还只有 1 个,
+    匹配就会误判"不在期望城市内"。这里以简历为权威来源覆盖 cities。"""
+    prefs = dict(profile.get("preferences") or {})
+    uid = profile.get("user_id")
+    if not uid:
+        return prefs
+    try:
+        from . import resume_service
+        latest = resume_service.latest_parsed(uid)
+        if latest:
+            raw = str(resume_service.field_values(latest).get("expected_city") or "")
+            cities = [c for c in re.split(r"[,，/、;；\s]+", raw) if c]
+            if cities:
+                prefs["cities"] = cities
+    except Exception:
+        pass
+    return prefs
+
+
 def _location_dim(profile_prefs: dict, job_location: dict) -> tuple[float, list[str]]:
     p_cities = profile_prefs.get("cities") or []
     j_city = (job_location or {}).get("city")
@@ -97,7 +117,7 @@ def hard_filters(profile: dict, job: dict) -> list[dict]:
     """用户明确设置的硬性条件(PRD 5.6:违反即不符合,不计入符合推荐)。"""
     results = []
     cons = profile.get("constraints") or {}
-    prefs = profile.get("preferences") or {}
+    prefs = _prefs_with_resume_cities(profile)
     loc = json.loads(job["location_json"])
     salary = json.loads(job["salary_json"])
 
@@ -154,7 +174,7 @@ def match_job(profile: dict, job: dict) -> dict:
     desc = job["description_text"] or ""
     salary = json.loads(job["salary_json"])
     loc = json.loads(job["location_json"])
-    prefs = profile.get("preferences") or {}
+    prefs = _prefs_with_resume_cities(profile)
     missing: list[str] = []
     risk = _risk_signals(job)
 

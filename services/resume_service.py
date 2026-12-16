@@ -330,12 +330,33 @@ def parse_resume_text(text: str) -> dict:
                 r"([\u4e00-\u9fa5]{2,6}?)市",
                 r"(?:求职意向|意向城市|期望城市)\s*[:：]?\s*([\u4e00-\u9fa5]{2,6})",
                 r"(?:在|到)\s*([\u4e00-\u9fa5]{2,6})\s*(?:工作|就业)"):
-        m = re.search(pat, city_line)
-        if m:
-            city = m.group(1).strip("市省 ")
-            if city and not re.search(r"(社招|应届|全职|兼职|出差|驻场)", city):
-                put("expected_city", city + "市", m.group(0)[:40], 0.8)
+        # 期望城市常常是多个:「期望城市：长沙市、广州市、杭州市、武汉市」。
+        # 原实现只取第一个匹配就 break,画像里永远只有一个城市,
+        # 匹配时会把广州的岗位误判成"不在期望城市内"(用户实际反馈)。
+        # 按标签优先级扫描:专指城市的标签优先,最后才退到宽泛的「求职意向」。
+        cities = []
+        for label in ("期望城市", "意向城市", "期望地点", "意向工作地", "期望工作地", "求职意向"):
+            span = re.search(label + r"[^:：\n]{0,8}[:：]?\s*([^\n]{2,80})", city_line)
+            if not span:
+                continue
+            cand = re.split(r"(?:期望薪资|意向岗位|目标岗位|期望职位|期望行业"
+                            r"|到岗|联系方式|电话|邮箱)", span.group(1))[0]
+            got = []
+            for tok in re.split(r"[、,，/;；|]+|\s{2,}", cand):
+                mc = re.match(r"^([\u4e00-\u9fa5]{2,5})(?:市|省|地区)?$", tok.strip(" 　"))
+                if not mc:
+                    continue
+                c = mc.group(1)
+                if re.search(r"(社招|应届|全职|兼职|出差|驻场|岗位|职位|薪资|期望|开发|工程)", c):
+                    continue
+                if c not in got:
+                    got.append(c)
+            if got:
+                cities = got
                 break
+        if cities:
+            put("expected_city", "、".join(cities), city_line[:60], 0.8)
+            break
 
     # 意向岗位:简历里通常直接写明,应优先于"城市+技能拼接"作为画像名称
     # 兼容 "求职意向：AI Agent 开发 / FDE" 这种写法(此前只认"意向岗位",于是
