@@ -317,11 +317,26 @@ function analysisBandHtml(res) {
       ${ai.configured ? "" : '<span class="tag yellow">未配置 AI:以下为规则结果</span>'}
     </div>
     <div class="insight-list">
-      ${(run.insights || []).map((i) => `
+      ${(() => {
+        // 每次分析都会给同一岗位再产一条结论,重复堆叠会把真正要看的东西淹掉;
+        // "薪资/技能分布"属于市场洞察,不该混在岗位解读里。
+        const seen = new Set();
+        const rows = [];
+        for (const i of (run.insights || [])) {
+          if (!i) continue;
+          const subj = String(i.subject || "");
+          if (/薪资|薪酬|技能需求|分布|市场/.test(subj)) continue;
+          const k = subj.replace(/\s+/g, "");
+          if (!k || seen.has(k)) continue;
+          seen.add(k);
+          rows.push(i);
+        }
+        return rows.slice(0, 8).map((i) => `
         <div class="insight-row">
           <span class="tag ${i.engine === "ai" ? "green" : "gray"}">${i.engine === "ai" ? "AI" : "规则"}</span>
           <div><strong>${esc(i.subject || "")}</strong><div class="note">${esc(i.text || "")}</div></div>
-        </div>`).join("") || '<p class="note">这次没有产生结论。</p>'}
+        </div>`).join("") || '<p class="note">这次没有产生结论。</p>';
+      })()}
     </div>
     ${(mk.limitations || []).length
       ? `<div class="source-status-note">${(mk.limitations || []).map((l) => esc(l)).join(" · ")}</div>` : ""}
@@ -1240,6 +1255,19 @@ const KANBAN_COLS = [
 async function renderProgress() {
   const body = document.getElementById("pageBody");
   const apps = await api("GET", "/applications").catch(() => []);
+  if (!apps.length) {
+    // 新用户看到 5 个"暂无记录"的列是纯噪声:给一个明确的下一步。
+    body.innerHTML = `
+      <div class="card panel" style="text-align:center;padding:38px 20px">
+        <p style="font-size:15px;font-weight:800;color:var(--content);margin-bottom:8px">还没有开始投递</p>
+        <p class="note" style="margin:0 auto 16px;max-width:46ch">在「岗位发现」里挑一个匹配度高的岗位,
+          点「加入求职进度」,它就会出现在这里。之后每推进一步(准备投递 / 已投递 / 面试),
+          都由你确认,系统不会替你改状态。</p>
+        <button class="btn btn-primary btn-sm" onclick="renderPage('jobs')">去看匹配度高的岗位</button>
+      </div>
+      <div class="notice-box">投递记录关联岗位与简历版本;系统不会把"点击原平台链接"误记为"已投递"——状态变更需要你确认。</div>`;
+    return;
+  }
   const colOf = (a) => ["interview_scheduled", "interview_done", "offer", "rejected", "closed"].includes(a.status) ? "interview" : a.status === "viewed" ? "contacting" : a.status;
   body.innerHTML = `
     <div class="kanban">
@@ -2365,7 +2393,7 @@ async function renderCareer() {
                 <div class="job-meta">
                   <span>熟练度 ${s.self_level ?? "—"}/5</span>
                   <span>证据 ${s.evidence_count} · 已验证 ${s.verified_count}</span>
-                  <span>${esc(s.category)}</span>
+                  <span>${esc({ tech: "技术", tool: "工具", soft: "通用能力", domain: "行业知识", cert: "证书" }[s.category] || s.category || "")}</span>
                 </div>
               </div>
               <button class="btn btn-quiet btn-sm" onclick="editSkill('${esc(s.canonical_name)}')">修正</button>
@@ -2376,7 +2404,13 @@ async function renderCareer() {
             <h3>竞争力总览</h3>
             <div class="list-row"><span>技能总数</span><strong>${summary.skills_total}</strong></div>
             <div class="list-row"><span>证据总数 / 已验证</span><strong>${summary.evidence_total} / ${summary.evidence_verified}</strong></div>
-            <div class="list-row"><span>状态分布</span><span class="note">${Object.entries(summary.status_distribution).map(([k,v])=>k+":"+v).join(" · ")||"—"}</span></div>
+            <div class="list-row"><span>状态分布</span><span class="note">${(() => {
+            const label = { material_confirmed: "材料支持已确认", user_claimed: "用户自述",
+                            pending_verification: "待核验", learning: "学习中", rejected: "已拒绝" };
+            return Object.entries(summary.status_distribution || {})
+              .map(([k, v]) => (label[k] || k) + " " + v).join(" · ") || "—";
+          })()}</span></div>
+          ${summary.evidence_total === 0 ? '<div class="note" style="margin-top:6px">还没有任何证据。先给最想写的 3 个技能各补一条(项目或工作经历),简历里才敢写"熟练"。</div>' : ""}
             <p class="note">${esc(summary.note)}</p>
           </div>
         </div>
