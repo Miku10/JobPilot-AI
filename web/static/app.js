@@ -1115,7 +1115,6 @@ function resumeCardHtml(fields) {
     return `<div class="resume-entry">
         ${title || head.period ? `<div class="resume-entry-head">
           ${title ? `<b>${esc(title)}</b>` : ""}
-          ${head.role && head.org ? `<em>${esc(head.role)}</em>` : ""}
           ${head.period ? `<span>${esc(head.period)}</span>` : ""}
         </div>` : ""}
         ${details.length ? `<ul>${details.map((d) => `<li>${esc(d)}</li>`).join("")}</ul>` : ""}
