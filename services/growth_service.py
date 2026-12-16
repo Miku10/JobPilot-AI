@@ -118,6 +118,81 @@ def create_plan_from_gap(user_id: str, payload: dict) -> dict:
     return {"draft": plan, "note": "草稿已生成;确认后请调用 confirm=true 保存"}
 
 
+# 技能 -> 具体练法。
+# 用户明确说过:交付物/验收标准写"待补充"等于把设计问题丢给用户,毫无作用。
+# 这里按技能给"两周内能做完、做完能写进简历"的具体任务;没收录的用通用兜底。
+SKILL_PLAYBOOK = [
+    (("python", "脚本"), {
+        "deliverable": "用 Python 写一个真实用得到的运维小工具(如批量巡检/日志清理),放仓库并写 README",
+        "acceptance": "说清它解决什么问题、输入输出是什么、异常怎么处理;能演示一次完整运行",
+        "effort": "8-12 小时",
+        "resume": "用 Python 实现 {skill} 相关自动化脚本,覆盖 N 台主机,把人工检查从 X 分钟降到 Y 秒",
+    }),
+    (("sql", "数据库"), {
+        "deliverable": "针对一张真实业务表写 10 条分析查询(含至少 2 条窗口函数),输出一份结论清单",
+        "acceptance": "每条查询能回答一个业务问题;能解释执行计划与索引选择",
+        "effort": "6-8 小时",
+        "resume": "用 SQL 完成 {skill} 业务分析,产出 10 条可复用查询,支撑 X 项运营决策",
+    }),
+    (("监控", "告警", "prometheus", "grafana"), {
+        "deliverable": "给一个服务做 3 个 SLI 指标 + 2 条告警规则,并写一页值班处置手册",
+        "acceptance": "能演示一次告警触发到处置闭环;指标口径写清楚",
+        "effort": "10-16 小时",
+        "resume": "为 X 个服务搭建 {skill} 体系(3 项 SLI + 2 条告警),故障平均发现时间从 X 分钟降到 Y 分钟",
+    }),
+    (("大模型", "llm", "agent", "rag"), {
+        "deliverable": "用开源模型搭一个可用的内部工具(工单总结或知识问答),记录效果与失败案例",
+        "acceptance": "有 10 条真实输入的效果对比;能说明提示词与检索策略的取舍",
+        "effort": "12-20 小时",
+        "resume": "基于 {skill} 实现 XX 内部工具,处理 N 条/天,人工整理时间减少 X%",
+    }),
+    (("elasticsearch", "es", "检索"), {
+        "deliverable": "把一批真实日志导入 ES,写 5 条查询 + 一个看板,说明索引设计的取舍",
+        "acceptance": "能解释 mapping 选择;查询在百万级数据上耗时可控",
+        "effort": "10-14 小时",
+        "resume": "用 {skill} 建成日志检索,支撑 X GB/天 数据的分钟级定位",
+    }),
+    (("kubernetes", "k8s", "容器", "docker"), {
+        "deliverable": "把一个现成应用容器化并部署到 K8s,写清探针、资源限制与滚动更新配置",
+        "acceptance": "能演示滚动更新不中断;资源与探针参数有依据",
+        "effort": "12-16 小时",
+        "resume": "用 {skill} 完成 XX 应用容器化与上线,发布耗时从 X 降到 Y,回滚 <1 分钟",
+    }),
+    (("linux", "shell", "运维"), {
+        "deliverable": "写一套部署/巡检脚本(含回滚),在测试机跑通并留下执行日志",
+        "acceptance": "幂等可重复执行;异常有明确退出码与日志",
+        "effort": "8-12 小时",
+        "resume": "用 {skill} 编写部署与巡检脚本,覆盖 X 台机器,发布人工步骤从 X 步降到 Y 步",
+    }),
+    (("redis", "mysql", "postgres"), {
+        "deliverable": "定位一次真实慢查询并优化,保留优化前后的耗时与执行计划对比",
+        "acceptance": "给出索引/查询改写依据;P95 耗时下降可量化",
+        "effort": "6-10 小时",
+        "resume": "优化 {skill} 慢查询,接口 P95 从 X ms 降到 Y ms",
+    }),
+    (("交互", "设计", "ui", "ux"), {
+        "deliverable": "挑一个真实页面做 3 个可用性问题分析 + 改版草图",
+        "acceptance": "每个问题有截图证据与改进前后对比",
+        "effort": "8-12 小时",
+        "resume": "完成 XX 页面 {skill} 改版,关键任务完成率从 X% 提升到 Y%",
+    }),
+]
+DEFAULT_PLAYBOOK = {
+    "deliverable": "做一个两周内能交付的最小项目(仓库或文档),把 {skill} 用在一个真实场景里",
+    "acceptance": "能说清问题、你的做法、结果,以及如果重做会改什么",
+    "effort": "10-16 小时",
+    "resume": "用 {skill} 完成 XX 项目,解决 X 问题,带来 Y 结果(请替换成真实数字)",
+}
+
+
+def playbook_for(skill_name: str) -> dict:
+    key = str(skill_name or "").lower()
+    for words, item in SKILL_PLAYBOOK:
+        if any(w in key for w in words):
+            return item
+    return DEFAULT_PLAYBOOK
+
+
 def create_plan_from_market(user_id: str, payload: dict) -> dict:
     """按"市场真实要求 - 我已录入的技能"生成学习计划。
 
@@ -138,7 +213,26 @@ def create_plan_from_market(user_id: str, payload: dict) -> dict:
 
     own = {str(s.get("canonical_name") or "").strip().lower()
            for s in career_service.list_skills(user_id)}
-    gaps = [r for r in rows if str(r.get("skill_name") or "").strip().lower() not in own][:5]
+    # 只保留"和你能对上的岗位"里真正出现的技能。
+    # 市场样本混着设计/产品岗,不筛就会让运维去补「交互设计」——用户明确说这没用。
+    conn = database.get_conn()
+    fitted = conn.execute(
+        "SELECT j.description_text d FROM job_matches m JOIN jobs j ON j.id = m.job_id"
+        " WHERE m.user_id=? AND m.score >= 60 ORDER BY m.score DESC LIMIT 40",
+        (user_id,)).fetchall()
+    corpus = "\n".join(str(r["d"] or "").lower() for r in fitted)
+    gaps = []
+    for r in rows:
+        name = str(r.get("skill_name") or "").strip()
+        if not name or name.lower() in own:
+            continue
+        if corpus and name.lower() not in corpus:
+            continue          # 你能对上的岗位里没提到,就别占用两周工时
+        gaps.append(r)
+    gaps = gaps[:5]
+    if not gaps and corpus:
+        return {"ready": True, "draft": None,
+                "note": "匹配到的岗位并没有额外要求你现在缺的技能,先去优化简历。"}
     if not gaps:
         return {"ready": True, "draft": None,
                 "note": "市场前列的技能你都已录入,可以直接去优化简历。"}
@@ -148,12 +242,14 @@ def create_plan_from_market(user_id: str, payload: dict) -> dict:
     for g in gaps:
         name = g.get("skill_name")
         demand = g.get("mention_rate_display") or ""
+        pb = playbook_for(name)
         milestones.append({
             "title": f"补齐 {name}",
-            "rationale": f"近 {window_days} 天有 {demand} 的岗位要求 {name},你还没有录入这项能力。",
-            "deliverable": f"一个能证明 {name} 的小产出:项目片段 / 练习记录 / 证书任一即可",
-            "acceptance_criteria": f"能在简历里写出一条带结果的 {name} 经历",
-            "estimated_effort": "2-4 周(按你每周可投入时间调整)",
+            "rationale": f"近 {window_days} 天有 {demand} 的岗位要求 {name},你还没有录入这项能力。"
+                         f"做完这条可以直接写进简历:「{pb['resume'].format(skill=name)}」",
+            "deliverable": pb["deliverable"].format(skill=name),
+            "acceptance_criteria": pb["acceptance"].format(skill=name),
+            "estimated_effort": pb["effort"],
             "due_date": (date.fromisoformat(today) + timedelta(days=30)).isoformat(),
         })
     plan = {"title": f"按市场缺口制定的学习计划(近 {window_days} 天)",

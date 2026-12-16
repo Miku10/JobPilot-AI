@@ -2550,12 +2550,10 @@ async function renderGrowth() {
               ${m.rationale ? `<div class="micro" style="margin-top:4px">${esc(m.rationale)}</div>` : ""}
             </div>
             <div class="row-actions">
-              <button class="btn btn-quiet btn-sm" onclick="msEdit('${m.id}')">编辑</button>
+              <button class="btn btn-quiet btn-sm" onclick="msEdit('${m.id}')">改一改</button>
               ${m.status !== "done" ? `
-                <button class="btn btn-secondary btn-sm" onclick="msStatus('${m.id}','doing')">开始</button>
-                <button class="btn btn-quiet btn-sm" onclick="msStatus('${m.id}','blocked')">受阻</button>
-                <button class="btn btn-primary btn-sm" onclick="msDone('${m.id}')">标记完成</button>` : `
-                <button class="btn btn-primary btn-sm" onclick="msHarvest('${m.id}')">沉淀为简历事实</button>`}
+                                                <button class="btn btn-primary btn-sm" onclick="msDone('${m.id}')">做完了</button>` : `
+                <button class="btn btn-primary btn-sm" onclick="msHarvest('${m.id}')">写进简历</button>`}
             </div>
           </div>`).join("")}
       </div>`).join("") : '<div class="card panel"><div class="empty-state">暂无成长计划。可从「我的竞争力」的差距分析一键生成,或手动新建。</div></div>'}`;
@@ -2656,7 +2654,7 @@ window.msHarvest = async function (id) {
     suggested = p.suggested_content || "";
   } catch (e) { /* 取不到草稿就留空,不阻塞 */ }
   openModal(`
-    <div class="modal-head"><h3>沉淀为简历事实</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+    <div class="modal-head"><h3>写进简历</h3><button class="modal-close" onclick="closeModal()">×</button></div>
     <p class="note">下面是系统按任务内容起草的,请改成你自己的表述(做了什么、何时、职责、结果来源)。
       添加后为「用户自述」状态;补充材料并确认后才可作为确定事实进入简历草稿。</p>
     <div class="field"><textarea id="hfContent" placeholder="例如:独立完成配电箱改造项目(2026-11,负责方案与实施,验收记录见附件)">${esc(suggested)}</textarea></div>
@@ -2866,7 +2864,7 @@ async function renderWorkshop() {
             </div>
             <div class="row-actions">
               <button class="btn btn-secondary btn-sm" onclick="draftDetail('${d.id}')">查看 / 校验</button>
-              <button class="btn btn-quiet btn-sm" onclick="draftEdit('${d.id}')">编辑</button>
+              <button class="btn btn-quiet btn-sm" onclick="draftEdit('${d.id}')">改一改</button>
             </div>
           </div>`).join("") || '<div class="empty-state">暂无草稿。</div>'}
       </div>
@@ -3053,7 +3051,7 @@ window.draftDetail = async function (id) {
         <span>陈述 ${d.claims.length} 条</span>
         <span>${d.claims.filter((c) => c.review_status === "approved").length} 已批准</span>
         <span>${fmtTime(d.created_at)}</span>
-        <button class="btn btn-quiet btn-sm" style="margin-left:auto" onclick="draftEdit('${d.id}')">编辑</button>
+        <button class="btn btn-quiet btn-sm" style="margin-left:auto" onclick="draftEdit('${d.id}')">改一改</button>
       </div>
     </div>
     <details class="resume-raw">
