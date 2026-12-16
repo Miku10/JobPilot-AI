@@ -2409,14 +2409,58 @@ async function renderCareer() {
     </div>
     <div id="csBody"><p class="note">加载中…</p></div>`;
   const load = async () => {
-    const [skills, summary] = await Promise.all([
+    const [skills, summary, mk, run] = await Promise.all([
       api("GET", "/career/skills"), api("GET", "/career/profile"),
+      api("GET", "/market/skills?window_days=30&limit=10").catch(() => ({ skills: [] })),
+      api("GET", "/analysis/latest").catch(() => null),
     ]);
     const statusTag = (k) => {
       const [text, tone] = LABELS.skill_status[k] || [k, "gray"];
       return `<span class="tag ${tone}">${esc(text)}</span>`;
     };
+    // ---- 评估优先:先给结论和分数,技能清单只是明细 ----
+    const topMk = (mk.skills || []).slice(0, 10);
+    const own = new Set(skills.map((x) => String(x.canonical_name || "").toLowerCase()));
+    const covered = topMk.filter((x) => own.has(String(x.skill_name || "").toLowerCase()));
+    const missing = topMk.filter((x) => !own.has(String(x.skill_name || "").toLowerCase()));
+    const coveragePct = topMk.length ? Math.round(covered.length / topMk.length * 100) : 0;
+    const withEvidence = skills.filter((x) => (x.verified_count || 0) > 0).length;
+    const evidPct = skills.length ? Math.round(withEvidence / skills.length * 100) : 0;
+    // /analysis/latest 返回 {run:{...}},不是 run 本身 —— 取错就永远是 0/0
+    const runObj = (run && (run.run || run)) || {};
+    const sm = runObj.summary || {};
+    const hitPct = sm.matched ? Math.round((sm.hard_passed || 0) / sm.matched * 100) : 0;
+    const verdict = !skills.length
+      ? "还没有技能记录:先点上面「从简历导入技能」,再回来做评估。"
+      : `你的背景覆盖了市场最常要求的 ${covered.length}/${topMk.length} 项技能;`
+        + (missing.length ? `还缺 ${missing.slice(0, 3).map((x) => x.skill_name).join("、")}。` : "关键项都齐了。")
+        + (withEvidence ? `其中 ${withEvidence} 项有可核验证据。` : "目前没有任何可核验证据,投递前先把最核心的 3 项补上材料。");
     document.getElementById("csBody").innerHTML = `
+      <div class="card panel" style="margin-bottom:var(--s4)">
+        <div class="panel-head"><h3>评估结论</h3>
+          <span class="micro">口径:你的简历 + 已录入技能 + 近 30 天市场样本</span></div>
+        <p class="career-verdict">${esc(verdict)}</p>
+        <div class="stat-grid" style="margin:var(--s3) 0 0">
+          <div class="card stat-card"><div class="stat-top">市场覆盖</div>
+            <div class="stat-number">${coveragePct}%</div>
+            <div class="stat-foot">市场 TOP10 技能你已具备 ${covered.length}/${topMk.length}</div></div>
+          <div class="card stat-card"><div class="stat-top">证据强度</div>
+            <div class="stat-number">${evidPct}%</div>
+            <div class="stat-foot">${withEvidence}/${skills.length} 项技能有可核验材料</div></div>
+          <div class="card stat-card"><div class="stat-top">岗位命中</div>
+            <div class="stat-number">${hitPct}%</div>
+            <div class="stat-foot">${sm.hard_passed || 0}/${sm.matched || 0} 个岗位硬条件通过</div></div>
+        </div>
+        ${missing.length ? `<div class="career-gaps" style="margin-top:var(--s3)">
+          <div class="micro" style="margin-bottom:6px">先补这三项(按市场需求排序)</div>
+          ${missing.slice(0, 3).map((x) => `
+            <div class="list-row"><span>${esc(x.skill_name)}</span>
+              <span class="note">${esc(x.mention_rate_display || "")} 岗位要求</span></div>`).join("")}
+          <button class="btn btn-primary btn-sm" style="margin-top:10px"
+            onclick="renderPage('growth')">按这个缺口生成学习计划</button>
+        </div>` : ""}
+      </div>
+      <div class="micro" style="margin:0 0 8px">技能明细(${skills.length} 项,评估见上)</div>
       <div class="two-col">
         <div class="card panel">
           <div class="panel-head">

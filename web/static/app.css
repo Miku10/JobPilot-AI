@@ -2081,3 +2081,7 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) {
 .bar-wrap .bar-label { position: relative; padding: 0 8px; font-size: 12px; color: var(--content); }
 .bar-wrap .bar-label b { color: var(--content-2); font-weight: 700; margin-left: 4px; }
 @media (max-width: 760px) { .skill-rank-row { grid-template-columns: 16px minmax(0, 1fr); gap: 8px; } }
+
+/* 我的竞争力:评估结论句 */
+.career-verdict { font-size: 13.5px; line-height: 1.85; color: var(--content); margin: 6px 0 0; max-width: 62ch; }
+.career-gaps .list-row { padding: 4px 0; }
