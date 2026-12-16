@@ -199,7 +199,10 @@ def tidy_description(text):
         break
     else:
         _i = min(len(lines), 12)
-    lines = lines[_i:]
+    # 但不能把整段都吃掉:全是短行时宁可保留原文,
+    # 否则描述变成空字符串,界面上就是一条大片空白(用户截图)。
+    if _i < len(lines):
+        lines = lines[_i:]
     for ln in lines:
         if len(ln) <= 24 and _NOISE_LINE_RE.match(ln):
             continue

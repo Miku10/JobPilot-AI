@@ -2006,6 +2006,13 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) {
 }
 
 /* ================= 岗位描述排版 ================= */
+.jd-box {
+  display: flex; flex-direction: column; gap: 8px;
+  margin-bottom: var(--s3); padding: 12px 14px;
+  border: 1px solid var(--line); border-radius: var(--r-card);
+  background: var(--surface-2);
+}
+.jd-label { font-size: 12px; font-weight: 800; color: var(--content); line-height: 1.4; }
 /* 抓来的是整段纯文本,原来整块塞进等宽盒子读起来像日志。
    这里按"标签 + 小标题 + 列表"分层,正文 12.5px / 1.75 行高。 */
 .jd-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }

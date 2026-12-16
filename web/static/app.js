@@ -553,7 +553,9 @@ function renderJdHtml(text) {
     || (l.length <= 14 && !/[:：【】、。；;]/.test(l) && !/^\d/.test(l) && !JD_HEAD_RE.test(l));
   let lead = 0;
   while (lead < lines.length && lead < 15 && headNoise(lines[lead])) lead += 1;
-  if (lead) lines = lines.slice(lead);
+  // 不能裁到什么都不剩:全是短行(一串技能标签)时宁可原样显示,
+  // 否则界面上就是一条大片空白(用户截图里那个空盒子)。
+  if (lead && lead < lines.length) lines = lines.slice(lead);
 
   // 「4、」这种只有序号没有内容的行,和下一行合并,
   // 否则会渲染成一个孤零零的编号 + 一个错位的段落(用户截图里就是这样)
@@ -619,6 +621,10 @@ function renderJdHtml(text) {
   }
   flush();
 
+  // 裁完什么都不剩时不能输出空盒子:界面上就是一条大片空白(用户截图)。
+  if (!html.length) {
+    return '<p class="note">没有抓到岗位描述正文。在招聘页面上点开这个岗位,插件会自动补全。</p>';
+  }
   return `${tags.length ? `<div class="jd-tags">${tags.map((t) => `<span class="tag gray">${esc(t)}</span>`).join("")}</div>` : ""}
     <div class="jd-body">${html.join("")}</div>`;
 }
@@ -839,9 +845,9 @@ window.openJobDetail = async function (jobId) {
       ${j.blue_collar_terms.settlement ? "结算: " + esc(j.blue_collar_terms.settlement) + "<br/>" : ""}
       ${j.blue_collar_terms.required_certificates ? "证书要求: " + esc(j.blue_collar_terms.required_certificates.join(", ")) : ""}
     </div></div>` : ""}
-    <div class="code-box" style="margin-bottom:var(--s3)">
-      <strong style="color:var(--content)">岗位描述</strong>
-      <div style="margin-top:8px">${renderJdHtml(j.description_text)}</div>
+    <div class="jd-box">
+      <strong class="jd-label">岗位描述</strong>
+      ${renderJdHtml(j.description_text)}
     </div>
     <div class="list-row"><span class="note">来源</span><span>${esc(srcInfo ? srcInfo.name : "未知")} · ${esc(captureLabel(j))} · 首次发现 ${fmtTime(j.first_seen_at)} · 最后核验 ${fmtTime(j.last_verified_at)}</span></div>
     ${j.source_url ? `<div class="list-row"><span class="note">原始链接</span><a class="text-link" href="${esc(j.source_url)}" target="_blank" rel="noopener noreferrer">打开来源 ↗</a></div>` : ""}
