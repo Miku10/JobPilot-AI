@@ -534,7 +534,10 @@ function renderJdHtml(text) {
   const cleanText = String(text || "")
     .replace(/[\u200b-\u200f\u2060\ufeff]/g, "")
     .replace(/\r\n?/g, "\n");
-  let lines = cleanText.split("\n").map((s) => s.trim()).filter(Boolean);
+  // 只保留含可见字符的行:\u2800(盲文空位)/\u3164(韩文填充)这类占位符
+  // 不是空白、trim 不掉,渲染出来就是看不见却占高度的空行(用户截图里的空白)
+  const VISIBLE = /[0-9A-Za-z\u00c0-\u024f\u3040-\u30ff\u4e00-\u9fff\uFF00-\uFFEF.,;:!?()[\]{}<>/\\|@#$%&*+=_~^\-、。，；：！？《》（）【】]/;
+  let lines = cleanText.split("\n").map((s) => s.trim()).filter((s) => s && VISIBLE.test(s));
   if (!lines.length) return '<p class="note">没有抓到岗位描述正文。</p>';
 
   // 去掉开头的招聘者卡片/标签元信息:

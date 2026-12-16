@@ -103,6 +103,96 @@ def _find_lists(node, list_keys: tuple, depth: int = 0):
     return out
 
 
+import re
+
+
+# ---------------------------------------------------------------- 描述规范化
+# 这套规则原先只在"显示层 + 一次性清洗脚本"里,于是新采集的数据又变回脏的。
+# 挪进入库路径:不管来自插件、公共招聘网还是手工粘贴,入库前一律整理。
+_ZW_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff]")
+_NOISE_LINE_RE = re.compile(
+    r"^(去\s*App|前往\s*App|下载\s*App|与?BOSS随时沟通|立即沟通|继续沟通|我要沟通"
+    r"|微信扫码分享|扫码分享|分享|收藏|已收藏|举报|相关职位|查看更多.*|展开全部|收起|返回顶部)$",
+    re.IGNORECASE)
+_ACTIVE_RE = re.compile(r"^(?:刚刚|今日|本周|本月|近期|在线|离线)?\s*活跃$")
+_NAME_RE = re.compile(r"^[^\s:：·•【】、。；;,，]{2,4}$")
+_SCALE_RE = re.compile(r"^(\d{1,5}(?:\s*-\s*\d{1,5})?|\d{1,5}\+?)\s*人(?:以上)?$")
+_EXP_RE = re.compile(r"^(\d{1,2}(?:\s*-\s*\d{1,2})?)\s*年(?:以上)?(?:[、,，]\s*(?:本科|大专|硕士|博士))?$")
+_DEGREE_RE = re.compile(r"^(本科|大专|硕士|博士|中专|高中|学历不限)$")
+_COMPANY_TITLE_RE = re.compile(r"^(.{2,30}?)\s*[·•]\s*(.{1,16})$")
+_INFO_RE = re.compile(r"(公司信息|公司简介|工作地址|联系地址|免责声明|附近公司|相似职位)")
+# 不可见占位符:BOSS 正文里夹着 \u2800(盲文空位)/\u3164(韩文填充)这类字符,
+# 它们不是空白、trim 不掉,渲染出来就是看不见却占高度的空行(用户截图里那条空白)。
+_VISIBLE_RE = re.compile(r"[0-9A-Za-z\u00c0-\u024f\u3040-\u30ff"
+                         r"\u4e00-\u9fff\uFF00-\uFFEF"
+                         r".,;:!?()\[\]{}<>/\\|@#$%&*+=_~^\-’“”‘、。，；：！？《》（）【】]")
+# 「XX · 招聘者」里的"招聘者"是标签词,不是职位,别当成值
+_GENERIC_RECRUITER = {"招聘者", "招聘", "人事", "职位", "岗位", "HRBP岗", ""}
+
+
+def tidy_description(text):
+    """返回 (干净正文, 元信息 dict)。
+
+    实测 BOSS 把招聘者卡片放在描述**末尾**:
+      余丹凤 / 刚刚活跃 / 泛联新安 · HR / 3-5年、本科 / 计算机软件 / 100-499人
+    这些属于公司与招聘者属性,不该混在职责正文里,摘出来给界面当标签展示。
+    """
+    raw = _ZW_RE.sub("", str(text or "")).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [ln.strip() for ln in raw.split("\n") if ln.strip()]
+    lines = [ln for ln in lines if _VISIBLE_RE.search(ln)]
+    meta: dict[str, str] = {}
+
+    start = -1
+    for i in range(len(lines) - 1, -1, -1):
+        if _ACTIVE_RE.match(lines[i]):
+            # 姓名只在紧邻"活跃"时才认,否则「五险一金」「培训」这类标签会被当成人名
+            start = i - 1 if i > 0 and _NAME_RE.match(lines[i - 1]) else i
+            break
+    if start < 0:
+        for i in range(len(lines) - 1, -1, -1):
+            m = _COMPANY_TITLE_RE.match(lines[i])
+            # 公司名不一定带「有限公司」后缀(实测「数里行间 · HR」),
+            # 所以看它后面是否紧跟规模行来判定
+            if m and any(_SCALE_RE.match(x) for x in lines[i:]):
+                start = i
+                break
+    if start >= 0:
+        for x in lines[start:]:
+            m = _SCALE_RE.match(x)
+            if m:
+                meta.setdefault("scale", m.group(1) + "人")
+                continue
+            m = _EXP_RE.match(x)
+            if m:
+                meta.setdefault("experience", m.group(1) + "年")
+                continue
+            if _DEGREE_RE.match(x):
+                meta.setdefault("degree", x)
+                continue
+            m = _COMPANY_TITLE_RE.match(x)
+            if m:
+                meta.setdefault("company", m.group(1).strip())
+                title = m.group(2).strip()
+                if title and title not in _GENERIC_RECRUITER:
+                    meta.setdefault("recruiter", title)
+                continue
+            if _ACTIVE_RE.match(x):
+                continue
+            if _NAME_RE.match(x) and not meta.get("reporter"):
+                meta["reporter"] = x
+                continue
+        lines = lines[:start]
+
+    kept = []
+    for ln in lines:
+        if len(ln) <= 24 and _NOISE_LINE_RE.match(ln):
+            continue
+        if len(ln) <= 40 and _INFO_RE.search(ln):
+            continue
+        kept.append(ln)
+    return "\n".join(kept).strip(), meta
+
+
 def normalize(platform: str, raw: dict) -> dict | None:
     """把接口记录映射为岗位字段;丢弃任何凭证/联系方式类内容。
 
@@ -256,7 +346,8 @@ def import_items(user_id: str, platform: str, items: list[dict], page_url: str) 
             # 描述必须"像正文":只有一串技能标签(TypeScript/CSS/Vue…)不算描述。
             # 实测详情面板还没渲染出职责时,抓到的就是这种标签块,入库后
             # 岗位详情里只有几个词,看着像坏了。
-            desc_text = (rec.get("desc") or "").strip()
+            desc_text, dmeta = tidy_description(rec.get("desc"))
+            rec["desc"] = desc_text          # 闸门与入库都用整理后的正文
             has_prose = any(len(ln.strip()) >= 15 for ln in desc_text.split("\n"))
             if not desc_text or not has_prose:
                 missing.append("职位描述")
@@ -272,16 +363,33 @@ def import_items(user_id: str, platform: str, items: list[dict], page_url: str) 
             if salary["min"] is None and rec.get("salary"):
                 salary = job_service.parse_salary_text(f"{rec['salary']} 元/月")
             labels = rec.get("labels") or ""
-            desc_bits = [d for d in (rec.get("desc"), labels,
-                                     rec.get("experience"), rec.get("degree"),
-                                     rec.get("industry"), rec.get("scale")) if d]
+            # 经验/学历/行业/规模不再拼进描述:它们进 requirements.company_meta 用标签展示
+            desc_bits = [d for d in (desc_text, labels) if d]
             desc = "\n".join(str(d) for d in desc_bits)[:6000]
+            req: dict = {"experience": rec.get("experience"), "degree": rec.get("degree")}
+            if dmeta:
+                req["company_meta"] = dmeta
             track = "blue_collar" if _looks_blue(rec) else "white_collar"
             dkey = capture_service._dedupe(company, title, city, salary.get("period") or "negotiable")
             exists = tx.execute(
                 "SELECT id, description_text FROM jobs WHERE dedupe_key=? AND status='active'",
                 (dkey,)).fetchone()
             if exists:
+                if dmeta:
+                    # 已存在的记录也补标签:第一次采集可能没点开详情、没拿到卡片
+                    row = tx.execute("SELECT requirements_json FROM jobs WHERE id=?",
+                                     (exists["id"],)).fetchone()
+                    try:
+                        rq = json.loads((row["requirements_json"] if row else None) or "{}")
+                    except json.JSONDecodeError:
+                        rq = {}
+                    cm = dict(rq.get("company_meta") or {})
+                    for k, v in dmeta.items():
+                        cm.setdefault(k, v)
+                    if cm != (rq.get("company_meta") or {}):
+                        rq["company_meta"] = cm
+                        tx.execute("UPDATE jobs SET requirements_json=? WHERE id=?",
+                                   (json.dumps(rq, ensure_ascii=False), exists["id"]))
                 # 重复采集必须回写描述:此前只更新时间戳,于是第一次(描述为空)入库后,
                 # 用户再采集一次也补不回岗位描述(实测:详情页描述整段丢失后无法修复)。
                 old_desc = exists["description_text"] or ""
@@ -309,8 +417,7 @@ def import_items(user_id: str, platform: str, items: list[dict], page_url: str) 
                     title, company, track,
                     json.dumps({"city": city, "district": rec.get("district")}, ensure_ascii=False),
                     json.dumps(salary, ensure_ascii=False),
-                    json.dumps({"experience": rec.get("experience"), "degree": rec.get("degree")},
-                               ensure_ascii=False),
+                    json.dumps(req, ensure_ascii=False),
                     desc, now, now, now, 0.9,
                     sanitizer.content_hash_text(desc or title), dkey, 0, "active", now, now,
                 ),
