@@ -184,6 +184,22 @@ def tidy_description(text):
         lines = lines[:start]
 
     kept = []
+    # 开头的技能标签块(「消费零售赛道 / VC/PE/FA从业经验 / 股权投资类投后管理」)
+    # 不是职责正文:实测某条记录正文前有 7 行这种标签,且夹着 U+2F00 康熙部首
+    # 之类的字体混淆字符,显示出来就是一条空白带。
+    _i = 0
+    for _i in range(min(len(lines), 12)):
+        _ln = lines[_i]
+        if (len(_ln) <= 14 and not re.search(r"[:：。；;、]", _ln)
+                and not re.match(r"^\d", _ln)
+                and not re.match(r"^【?(岗位职责|工作职责|职位描述|任职要求|任职资格"
+                                 r"|职位要求|岗位要求|职责描述|任职条件|工作内容|加分项"
+                                 r"|我们提供|福利待遇|岗位亮点)】?\s*[:：]?$", _ln)):
+            continue
+        break
+    else:
+        _i = min(len(lines), 12)
+    lines = lines[_i:]
     for ln in lines:
         if len(ln) <= 24 and _NOISE_LINE_RE.match(ln):
             continue
