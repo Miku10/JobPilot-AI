@@ -1,4 +1,4 @@
-"""数据源注册表:数据源目录、连接、授权状态(PRD 5.3 + docs03)。
+﻿"""数据源注册表:数据源目录、连接、授权状态(PRD 5.3 + docs03)。
 
 - 连接成功必须有可审计的授权记录或可解释的手动导入状态;
 - P0 不以平台 Cookie 是否有效作为连接成功标准;
@@ -17,6 +17,18 @@ SEED_SOURCES = [
      "official_url": "http://job.mohrss.gov.cn/", "integration_status": "manual_import_only",
      "capabilities": {"search": True, "auto_monitor": False, "manual_import": True, "manual_sync": True,
                       "note": "官方公开数据;手动触发同步,频率受限,仅限个人求职辅助"}},
+    {"code": "greenhouse", "name": "Greenhouse 招聘板", "source_type": "enterprise",
+     "official_url": "https://boards-api.greenhouse.io/", "integration_status": "manual_import_only",
+     "capabilities": {"search": False, "auto_monitor": False, "manual_import": True, "manual_sync": True,
+                      "note": "公司公开招聘板 JSON;手动按公司 token 同步,频率受限"}},
+    {"code": "lever", "name": "Lever 招聘板", "source_type": "enterprise",
+     "official_url": "https://api.lever.co/", "integration_status": "manual_import_only",
+     "capabilities": {"search": False, "auto_monitor": False, "manual_import": True, "manual_sync": True,
+                      "note": "公司公开招聘板 JSON;手动按公司 token 同步,频率受限"}},
+    {"code": "ashby", "name": "Ashby 招聘板", "source_type": "enterprise",
+     "official_url": "https://api.ashbyhq.com/", "integration_status": "manual_import_only",
+     "capabilities": {"search": False, "auto_monitor": False, "manual_import": True, "manual_sync": True,
+                      "note": "公司公开招聘板 JSON;手动按公司 token 同步,频率受限"}},
     {"code": "zhaopin", "name": "智联招聘", "source_type": "platform",
      "official_url": "https://www.zhaopin.com/", "integration_status": "not_configured",
      "capabilities": {"search": False, "auto_monitor": False, "manual_import": True,
