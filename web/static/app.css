@@ -2085,3 +2085,23 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) {
 /* 我的竞争力:评估结论句 */
 .career-verdict { font-size: 13.5px; line-height: 1.85; color: var(--content); margin: 6px 0 0; max-width: 62ch; }
 .career-gaps .list-row { padding: 4px 0; }
+
+
+/* ---------- 交互过渡:短、不拖沓,尊重减少动效偏好 ---------- */
+#pageBody { animation: pageIn .16s ease-out; }
+@keyframes pageIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+#modalBackdrop > div, #modalBackdrop .modal { animation: modalIn .15s ease-out; }
+@keyframes modalIn { from { opacity: 0; transform: translateY(6px) scale(.997); } to { opacity: 1; transform: none; } }
+.job-row { transition: background-color .12s ease; }
+.job-row:hover { background: var(--surface-2); }
+.kw-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+@media (prefers-reduced-motion: reduce) {
+  #pageBody, #modalBackdrop > div, #modalBackdrop .modal, .job-row {
+    animation: none !important; transition: none !important;
+  }
+}
+
+/* 按条目定制:勾选列表 */
+.bullet-picker { display: grid; gap: 6px; margin: 8px 0; max-height: 320px; overflow: auto; }
+.bullet-picker .checkline { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 1.7; }
+.bullet-picker input { margin-top: 3px; flex: none; }

@@ -236,9 +236,14 @@ def skill_trends(user_id: str, persona: str = "white_collar", region: str | None
         corpus = _fitted_corpus(user_id)
         if corpus:
             out = [x for x in out if str(x.get("skill_name") or "").lower() in corpus]
-    # 保存快照(可追溯)
+    # 保存快照(可追溯)。同一 (persona, region, window) 只保留最新一批:
+    # 此前每次分析都追加一行,同一技能堆到 12 行,聚合时会重复计算。
     now = database.utcnow()
     with database.tx(immediate=True) as tx:
+        tx.execute(
+            "DELETE FROM role_skill_demand WHERE role_code=? AND persona_scope=?"
+            " AND IFNULL(region_code,'')=IFNULL(?,'') AND window_start=? AND window_end=?",
+            (f"persona:{persona}", persona, region, start, end))
         for item in out:
             tx.execute(
                 "INSERT OR REPLACE INTO role_skill_demand (id, role_code, skill_id, region_code, persona_scope,"

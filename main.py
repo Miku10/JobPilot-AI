@@ -12,7 +12,7 @@ import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
@@ -32,6 +32,7 @@ from .services import (
     job_service,
     market_service,
     match_service,
+    ats_service,
     mohrss_service,
     progress_service,
     profile_service,
@@ -411,6 +412,34 @@ async def api_confirm_field(request: Request, resume_id: str, version_id: str, p
 
 
 # ---------------- 数据源与连接 API ----------------
+@app.get("/api/v1/sources/ats/providers")
+def api_ats_providers():
+    """支持的公开招聘板类型。"""
+    return ats_service.supported_providers()
+
+
+@app.post("/api/v1/sources/ats/sync")
+async def api_ats_sync(request: Request, payload: dict):
+    """按公司 token 同步 Greenhouse / Lever / Ashby 的公开招聘板。
+
+    请求:{ "provider": "greenhouse", "tokens": ["gitlab","stripe"], "limit": 50 }
+    """
+    provider = str(payload.get("provider") or "").strip().lower()
+    tokens = payload.get("tokens") or []
+    if isinstance(tokens, str):
+        tokens = [tokens]
+    tokens = [str(t).strip() for t in tokens if str(t).strip()]
+    if not provider or not tokens:
+        raise _http(ValueError("需要 provider 与至少一个 companies token"))
+    if len(tokens) > 10:
+        raise _http(ValueError("一次最多同步 10 个公司"))
+    limit = max(1, min(int(payload.get("limit") or 50), 100))
+    try:
+        return ats_service.sync_ats(user_id_from_request(request), provider, tokens, limit=limit)
+    except ValueError as e:
+        raise _http(e)
+
+
 @app.get("/api/v1/sources")
 def api_sources():
     return source_registry.list_sources()
@@ -464,6 +493,20 @@ async def api_sync_mohrss(request: Request, payload: dict = None):
 
 
 # ---------------- 岗位 API ----------------
+_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="8" fill="#4557d8"/>'
+    '<text x="16" y="23" font-size="17" font-weight="700" text-anchor="middle"'
+    ' fill="#ffffff" font-family="system-ui,sans-serif">J</text></svg>'
+)
+
+
+@app.get("/favicon.ico")
+def favicon():
+    """浏览器每次都会要 favicon;没有这个路由就会每页报一个 404。"""
+    return Response(_FAVICON_SVG, media_type="image/svg+xml")
+
+
 @app.get("/api/v1/jobs")
 def api_jobs(
     request: Request,
@@ -499,6 +542,15 @@ async def api_import_job(request: Request, payload: dict):
     # 2026-12-14:不再只排队"匹配",而是排队完整分析链(匹配只是其中一步)
     _enqueue_analysis(uid, "manual_import", [result["job_id"]])
     return result
+
+
+@app.get("/api/v1/jobs/{job_id}/keywords")
+def api_job_keywords(request: Request, job_id: str):
+    """JD 关键词覆盖:投递前知道差哪几个词。"""
+    try:
+        return job_service.job_keyword_coverage(user_id_from_request(request), job_id)
+    except ValueError as e:
+        raise _http(e)
 
 
 @app.get("/api/v1/jobs/{job_id}")

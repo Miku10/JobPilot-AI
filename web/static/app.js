@@ -735,6 +735,8 @@ async function renderJobs() {
     </div>
   `;
   let showSavedOnly = false;
+  let pageSize = 20;                     // 一次只渲染 20 行,85 条不再一次铺满 DOM
+  window.loadMoreJobs = () => { pageSize += 20; load(); };
   const load = async () => {
     const kw = document.getElementById("fKeyword").value.trim();
     const city = document.getElementById("fCity").value.trim();
@@ -765,7 +767,8 @@ async function renderJobs() {
       }
       return;
     }
-    box.innerHTML = jobs.map((j) => `
+    const shown = jobs.slice(0, pageSize);
+  box.innerHTML = shown.map((j) => `
       <article class="job-row" onclick="openJobDetail('${j.id}')" style="cursor:pointer">
         <div class="job-main">
           <div class="job-title-line"><strong>${esc(j.title)}</strong><span class="source-tag">${esc(captureLabel(j))}</span>${j.saved ? '<span class="tag teal">已收藏</span>' : ""}${j.career_track === "blue_collar" ? '<span class="tag yellow">技能岗位</span>' : ""}</div>
@@ -776,7 +779,11 @@ async function renderJobs() {
           <div class="job-salary">${esc(fmtSalary(j.salary))}</div>
           <span class="row-chevron" aria-hidden="true">›</span>
         </div>
-      </article>`).join("");
+      </article>`).join("") + (jobs.length > pageSize
+    ? `<div class="row-actions" style="justify-content:center;margin-top:12px">
+         <button class="btn btn-secondary btn-sm" onclick="loadMoreJobs()">显示更多(还有 ${jobs.length - pageSize} 条)</button>
+       </div>`
+    : "");
   };
   document.getElementById("fKeyword").addEventListener("keydown", (e) => { if (e.key === "Enter") load(); });
   document.getElementById("fCity").addEventListener("keydown", (e) => { if (e.key === "Enter") load(); });
@@ -860,6 +867,10 @@ window.openJobDetail = async function (jobId) {
       ${j.blue_collar_terms.settlement ? "结算: " + esc(j.blue_collar_terms.settlement) + "<br/>" : ""}
       ${j.blue_collar_terms.required_certificates ? "证书要求: " + esc(j.blue_collar_terms.required_certificates.join(", ")) : ""}
     </div></div>` : ""}
+    <div class="card panel" id="kwBox" style="margin-bottom:var(--s3)">
+      <div class="panel-head"><h3>关键词覆盖</h3><span class="micro">投递前先看差哪几个词</span></div>
+      <p class="note">加载中…</p>
+    </div>
     <div class="jd-box">
       <strong class="jd-label">岗位描述</strong>
       ${renderJdHtml(j.description_text)}
@@ -907,6 +918,24 @@ window.openJobDetail = async function (jobId) {
       closeModal(); toast("已加入求职进度(待评估)"); renderPage("progress");
     } catch (e) { toast(e.message); }
   };
+  api("GET", `/jobs/${jobId}/keywords`).then((kw) => {
+    const box = document.getElementById("kwBox");
+    if (!box) return;
+    if (!kw || !kw.total) {
+      box.innerHTML = `<div class="panel-head"><h3>关键词覆盖</h3></div>
+        <p class="note">${esc((kw && kw.note) || "无法比对关键词")}</p>`;
+      return;
+    }
+    box.innerHTML = `
+      <div class="panel-head"><h3>关键词覆盖</h3>
+        <span class="micro">${kw.coverage_pct}% · 岗位提到 ${kw.total} 个技能关键词</span></div>
+      <div class="kw-grid">
+        ${(kw.covered || []).map((x) => `<span class="tag green">${esc(x)}</span>`).join("")}
+        ${(kw.missing || []).map((x) => `<span class="tag amber">缺 ${esc(x)}</span>`).join("")}
+      </div>
+      <p class="note" style="margin-top:8px">${esc(kw.note || "")}</p>`;
+  }).catch(() => {});
+
   document.getElementById("doExpire").onclick = async () => {
     await api("POST", `/jobs/${jobId}/status`, { status: "expired" });
     closeModal(); toast("已标记失效;不会再作为新岗位通知"); renderPage("jobs");
@@ -1375,6 +1404,23 @@ async function renderSources() {
         <strong>同步地址可改</strong>:插件默认指向本机,你也可以填服务器地址;
         提交时只发送当前页可见文字与站点名称,不附带任何 Cookie。
       </div>
+    </div>
+    <div class="card panel" style="margin-top:16px">
+      <div class="panel-head"><h3>公司招聘板同步</h3>
+        <span class="micro">Greenhouse / Lever / Ashby 公开接口</span></div>
+      <p class="note" style="margin-bottom:10px">这些是公司自己的招聘系统(ATS)公开接口:无登录、无 Cookie。
+        填公司 token(招聘板网址里的那段,如 <code>boards.greenhouse.io/<b>gitlab</b></code>),一次最多 10 家。</p>
+      <div class="filterbar" style="margin-bottom:8px">
+        <select id="atsProvider" style="width:150px">
+          <option value="greenhouse">Greenhouse</option>
+          <option value="lever">Lever</option>
+          <option value="ashby">Ashby</option>
+        </select>
+        <input type="text" id="atsTokens" placeholder="gitlab, stripe(逗号分隔)" style="flex:1;min-width:220px"/>
+        <input type="number" id="atsLimit" value="30" min="1" max="100" style="width:92px"/>
+        <button class="btn btn-primary btn-sm" id="atsSyncBtn" onclick="syncAts(this)">同步</button>
+      </div>
+      <div id="atsResult"></div>
     </div>
     <div class="card panel" id="captureCard" style="margin-top:var(--s4)">
       <div class="panel-head">
@@ -2259,6 +2305,8 @@ async function renderMarket() {
       api("GET", "/career/skills").catch(() => []),
     ]);
     const s = ov.sample;
+    const SAMPLE_MIN = 200;                       // 低于这个量,任何排名都不可当结论
+    const lowSample = (s.job_count || 0) < SAMPLE_MIN;
     const sigTag = ov.signal_level === "trend_candidate"
       ? '<span class="tag green">趋势候选</span>'
       : '<span class="tag yellow">观察信号</span>';
@@ -2279,7 +2327,9 @@ async function renderMarket() {
       </div>
 
       <div class="card panel" style="margin-bottom:var(--s4)">
-        <div class="panel-head"><h3>最常被要求的技能</h3><span class="micro">按提及岗位数排序 · 前 5</span></div>
+        <div class="panel-head"><h3>最常被要求的技能</h3>
+          <span class="micro">${lowSample ? `样本 ${s.job_count} 条,低于 ${SAMPLE_MIN},仅作参考` : "按提及岗位数排序 · 前 5"}</span></div>
+        ${lowSample ? `<div class="source-status-note">当前样本 ${s.job_count} 条(单平台、单日)。下面的排序只反映你采集到的岗位,<b>不代表市场排名</b>;样本 ≥ ${SAMPLE_MIN} 条后再看趋势。</div>` : ""}
         ${(() => {
           const own = new Set((mine || []).map((m) => String(m.canonical_name || "").toLowerCase()));
           const top = (tr.skills || []).slice(0, 5);
@@ -2907,7 +2957,10 @@ async function renderWorkshop() {
           <select id="variantJob">${allJobs.filter((j) => j.status === "active").slice(0, 60)
             .map((j) => `<option value="${j.id}">${esc(j.title)} · ${esc(j.company_name || "")}</option>`).join("")
             || '<option value="">先去「岗位发现」采集岗位</option>'}</select></div>
-        <button class="btn btn-primary btn-sm" id="variantMake">生成变体并看差异</button>
+        <div class="row-actions">
+          <button class="btn btn-primary btn-sm" id="variantMake">生成变体并看差异</button>
+          <button class="btn btn-secondary btn-sm" id="variantBullets">按条目定制(勾选)</button>
+        </div>
         <div id="variantBox" style="margin-top:12px"><p class="note">选一个岗位,点上面的按钮:会用主简历 + 与该岗位对应的已确认事实生成变体,并逐行标出新增/删除。</p></div>
       </section>
     </div>
@@ -2921,7 +2974,7 @@ async function renderWorkshop() {
     <div class="two-col">
       <div class="card panel">
         <div class="panel-head"><h3>职业事实库</h3><span class="micro">${facts.length} 条</span></div>
-        ${facts.map((f) => `
+        ${facts.slice(0, 8).map((f) => `
           <div class="list-row">
             <div style="min-width:0">
               <div class="job-title-line">
@@ -2943,7 +2996,7 @@ async function renderWorkshop() {
       </div>
       <div class="card panel">
         <div class="panel-head"><h3>定制草稿</h3><span class="micro">${drafts.length} 份</span></div>
-        ${drafts.map((d) => `
+        ${drafts.slice(0, 5).map((d) => `
           <div class="list-row">
             <div style="min-width:0">
               <div class="job-title-line">
@@ -3007,6 +3060,59 @@ async function renderWorkshop() {
       toast(`已生成「${v.job_title}」变体`);
     } catch (err) { box.innerHTML = `<p class="note text-danger">${esc(err.message)}</p>`; }
     finally { btn.disabled = false; btn.textContent = "生成变体并看差异"; }
+  };
+
+  // 按条目定制:主简历里的每条要点可勾选,默认勾选"命中岗位关键词"的条目。
+  // 外部验证过的痛点就是逐岗改简历;这里只选不写,避免 AI 编造。
+  document.getElementById("variantBullets").onclick = async (e) => {
+    const btn = e.currentTarget;
+    const box = document.getElementById("variantBox");
+    const jobId = (document.getElementById("variantJob") || {}).value;
+    if (!jobId) { toast("先选一个目标岗位"); return; }
+    const master = (document.getElementById("masterText") || {}).value || "";
+    if (!master.trim()) { toast("主简历还是空的"); return; }
+    btn.disabled = true; btn.textContent = "分析中…";
+    try {
+      const kw = await api("GET", `/jobs/${encodeURIComponent(jobId)}/keywords`).catch(() => null);
+      const words = ((kw && kw.covered) || []).map((w) => String(w).toLowerCase());
+      const lines = master.split("\n");
+      const bullets = lines.map((ln, i) => ({ i, ln })).filter((it) => /^\s*[-*]\s+/.test(it.ln));
+      const suggest = (ln) => {
+        const low = ln.toLowerCase();
+        return words.length === 0 || words.some((w) => low.includes(w));
+      };
+      box.innerHTML = `
+        <div class="panel-head" style="margin-bottom:8px"><h3>按条目定制</h3>
+          <span class="micro">${kw ? `岗位关键词 ${words.length} 个,已优先勾选命中项` : "该岗位无关键词,全部预勾选"}</span></div>
+        ${kw && (kw.missing || []).length ? `<div class="source-status-note">岗位还提到:${(kw.missing || []).map((x) => esc(x)).join("、")} —— 主简历里没有,考虑补一条对应经历。</div>` : ""}
+        <div class="bullet-picker">
+          ${bullets.map((it) => `<label class="checkline"><input type="checkbox" data-i="${it.i}" ${suggest(it.ln) ? "checked" : ""}/>
+            <span>${esc(it.ln.replace(/^\s*[-*]\s+/, ""))}</span></label>`).join("") || '<p class="note">主简历里还没有 "- " 形式的要点。</p>'}
+        </div>
+        <div class="row-actions" style="margin-top:10px">
+          <button class="btn btn-primary btn-sm" id="variantCompose">生成定制版</button>
+        </div>
+        <div id="variantOut"></div>`;
+      document.getElementById("variantCompose").onclick = () => {
+        const keep = new Set([...box.querySelectorAll(".bullet-picker input:checked")].map((x) => Number(x.dataset.i)));
+        const out = lines.filter((ln, i) => (!/^\s*[-*]\s+/.test(ln)) || keep.has(i)).join("\n");
+        const removed = bullets.length - keep.size;
+        document.getElementById("variantOut").innerHTML = `
+          <div class="source-status-note">已去掉 ${removed} 条未勾选要点,其余内容与主简历一致</div>
+          <pre class="variant-text">${esc(out)}</pre>
+          <div class="row-actions" style="margin-top:8px">
+            <button class="btn btn-secondary btn-sm" id="variantCopy">复制</button>
+          </div>`;
+        document.getElementById("variantCopy").onclick = async () => {
+          const r = await copyTextSmart(out, "定制版已复制");
+          if (!r.ok && r.method !== "manual") toast("复制失败,可手动选择上方文本");
+        };
+      };
+    } catch (err) {
+      box.innerHTML = `<p class="note text-danger">${esc(err.message)}</p>`;
+    } finally {
+      btn.disabled = false; btn.textContent = "按条目定制(勾选)";
+    }
   };
 
   document.getElementById("wfImportFacts").onclick = () => importFactsFromResume();
@@ -3176,6 +3282,7 @@ window.draftReview = async function (draftId) {
 // 用户不用手动 F5 才知道有新岗位进来。
 let __jobTotal = null;
 async function pollNewJobs() {
+  if (document.hidden) return;          // 后台标签页不轮询,省 CPU/电量
   try {
     const st = await api("GET", "/job-stats");
     if (st.total == null) return;
@@ -3193,3 +3300,26 @@ async function pollNewJobs() {
 }
 setTimeout(pollNewJobs, 8000);
 setInterval(pollNewJobs, 40000);
+
+// ---------- 公司招聘板(ATS)同步 ----------
+window.syncAts = async function (btn) {
+  const provider = (document.getElementById("atsProvider") || {}).value;
+  const raw = (document.getElementById("atsTokens") || {}).value || "";
+  const tokens = raw.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
+  const limit = Number((document.getElementById("atsLimit") || {}).value) || 30;
+  const box = document.getElementById("atsResult");
+  if (!tokens.length) { toast("先填公司 token,例如 gitlab"); return; }
+  btn.disabled = true; btn.textContent = "同步中…";
+  box.innerHTML = '<p class="note">正在拉取公开招聘板…</p>';
+  try {
+    const r = await api("POST", "/sources/ats/sync", { provider, tokens, limit });
+    box.innerHTML = `<div class="source-status-note">新增 ${r.imported} 条 · 更新 ${r.updated} 条 · 跳过 ${r.skipped} 条`
+      + `${(r.errors || []).length ? ` · 失败:${esc(r.errors.join("; "))}` : ""}</div>
+      <div class="micro" style="margin-top:6px">按板:${(r.boards || []).map((b) => `${esc(b.token)} ${b.ok ? b.fetched : "失败"}`).join(" · ")}</div>`;
+    if (r.imported) { toast(`已同步 ${r.imported} 条岗位`); pollNewJobs(); }
+  } catch (e) {
+    box.innerHTML = `<p class="note text-danger">${esc(e.message)}</p>`;
+  } finally {
+    btn.disabled = false; btn.textContent = "同步";
+  }
+};

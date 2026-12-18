@@ -7,6 +7,8 @@ PRD 5.4/5.5 + docs04 3.6:
 """
 from __future__ import annotations
 
+from datetime import datetime
+
 import hashlib
 import json
 import re
@@ -249,10 +251,76 @@ def _parse_job_text(text: str) -> dict:
     return out
 
 
+def _is_stale(last_seen_at: str | None, days: int = 30) -> bool:
+    if not last_seen_at:
+        return False
+    try:
+        seen = datetime.fromisoformat(str(last_seen_at).replace("Z", "+00:00"))
+        now = datetime.fromisoformat(database.utcnow().replace("Z", "+00:00"))
+        return (now - seen).days > days
+    except (ValueError, TypeError):
+        return False
+
+
+def job_keyword_coverage(user_id: str, job_id: str) -> dict:
+    """JD 关键词覆盖:岗位描述里提到的技能,简历里有没有。
+
+    外部验证过的真实痛点:投递被 ATS 关键词卡住,但求职者不知道差哪几个词。
+    这里只用技能词典做匹配,不做语义推测,结果可解释。
+    """
+    from . import resume_service
+
+    conn = database.get_conn()
+    row = conn.execute("SELECT title, description_text FROM jobs WHERE id=? AND user_id=?",
+                       (job_id, user_id)).fetchone()
+    if not row:
+        raise ValueError("岗位不存在")
+    desc = str(row["description_text"] or "").lower()
+    if not desc:
+        return {"total": 0, "covered": [], "missing": [], "coverage_pct": 0,
+                "note": "该岗位还没有正文,无法比对关键词"}
+
+    jd_skills: list[str] = []
+    for s in conn.execute("SELECT canonical_name, aliases_json FROM skill_taxonomy").fetchall():
+        names = [s["canonical_name"]] + (json.loads(s["aliases_json"] or "[]") or [])
+        if any(n and str(n).lower() in desc for n in names):
+            jd_skills.append(s["canonical_name"])
+    if not jd_skills:
+        return {"total": 0, "covered": [], "missing": [], "coverage_pct": 0,
+                "note": "岗位描述里没有识别到技能关键词"}
+
+    mine: set[str] = set()
+    try:
+        from . import career_service
+        mine = {str(x.get("canonical_name") or "").lower() for x in career_service.list_skills(user_id)}
+    except Exception:
+        mine = set()
+    latest = resume_service.latest_parsed(user_id)
+    blob = ""
+    if latest:
+        vals = resume_service.field_values(latest)
+        blob = " ".join([str(vals.get("skills") or ""), str(vals.get("experience") or "")]).lower()
+
+    covered, missing = [], []
+    for name in jd_skills:
+        low = name.lower()
+        if low in mine or low in blob:
+            covered.append(name)
+        else:
+            missing.append(name)
+    total = len(jd_skills)
+    return {"total": total, "covered": covered, "missing": missing,
+            "coverage_pct": round(len(covered) / total * 100) if total else 0,
+            "note": "关键词来自岗位正文与技能词典的精确匹配;不做语义推测"}
+
+
 def search_jobs(user_id: str, query: dict) -> list[dict]:
     """统一搜索(PRD 5.4)。支持关键词/城市/职业类型/薪资周期/来源/状态。"""
     conn = database.get_conn()
     where = ["status='active'"]
+    # 30 天没再出现的岗位默认不显示(招聘站上多数已关闭);显式要求时才带出
+    if not query.get("include_stale"):
+        where.append("(last_seen_at IS NULL OR julianday('now') - julianday(last_seen_at) <= 30)")
     params: list = []
     if query.get("career_track") in ("white_collar", "blue_collar"):
         where.append("career_track=?")
@@ -280,6 +348,7 @@ def search_jobs(user_id: str, query: dict) -> list[dict]:
     out = []
     for r in rows:
         d = dict(r)
+        d["stale"] = _is_stale(d.get("last_seen_at"))
         d["location"] = json.loads(d.pop("location_json") or "{}")
         d["salary"] = json.loads(d.pop("salary_json") or "{}")
         d.pop("requirements_json", None)
